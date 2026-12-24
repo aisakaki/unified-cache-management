@@ -1,0 +1,283 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "kv21/pipeline.h"
+#include "kv21/codec.h"
+#include <cstdlib>
+#include <cstdio>
+#include <new>
+
+namespace {
+using namespace kv;
+using namespace kv::v21;
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "check failed at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+    std::abort(); \
+} } while (false)
+
+// Keep the opaque CM pin alive without linking the real connection implementation.
+auto Pin()
+{
+    static const auto owner = std::make_shared<int>(42);
+    return std::shared_ptr<const PathLifetime>(owner, reinterpret_cast<const PathLifetime*>(owner.get()));
+}
+
+struct Paths final : PathControl {
+    int inflight = 0;
+    int admin = 0;
+    int probes = 0;
+    Availability selection = Availability::Ready;
+    Availability debit = Availability::Ready;
+    Availability SelectConnection(const PathRequest& r, ConnectionChoice& choice) override
+    {
+        CHECK(!r.probe);
+        choice = {Pin(), 41, r.command, r.command == Command::Exist};
+        return selection;
+    }
+    Availability SelectQP(const ConnectionChoice& c, std::size_t limit, SelectedPath& path) override
+    {
+        CHECK(!c.useAdmin && limit == 16);
+        path = {c, {41, 3}, 12, 4096, 8, 4, 2};
+        return selection;
+    }
+    Availability SelectAdminQP(const ConnectionChoice& c, SelectedPath& path) override
+    {
+        CHECK(c.useAdmin);
+        ++admin;
+        path = {c, {41, 0}, 4, 4096, 8, 4, 2};
+        return selection;
+    }
+    Availability CheckProbe(const Probe& p, TimePoint, SelectedPath& path) override
+    {
+        ++probes;
+        path = {{Pin(), p.target.connId, Command::KeepAlive, false}, p.target, 1, 4096, 1, 4, 2};
+        return selection;
+    }
+    Availability ConsumeQPInflight(const PathRequest&, const SelectedPath& path, std::size_t n,
+                                    TimePoint, QpDebit& out) override
+    {
+        if (debit == Availability::Ready) {
+            inflight += static_cast<int>(n);
+            out.ioNum = n;
+            out.path = path.id;
+            out.pin = path.connection.pin;
+        }
+        return debit;
+    }
+    void ReleaseQPInflight(QpDebit token) noexcept override
+    {
+        CHECK(token.pin && token.path.connId == 41);
+        inflight -= static_cast<int>(token.ioNum);
+        CHECK(inflight >= 0);
+    }
+};
+
+struct Device final : Provider {
+    int calls{};
+    std::size_t lastSlots{};
+    bool failMr{}, lostConnection{};
+    bool failSend{};
+    Status ResolveMemory(const SelectedPath& path, Range<const Buffer> in,
+                         Range<MrUse> out) const override
+    {
+        CHECK(path.nic == 4 && path.protectionDomain == 2 && in.size == out.size);
+        if (lostConnection) { return {StatusCode::CONNECTION_ERROR, {}}; }
+        if (failMr) { return {StatusCode::BUFFER_NOT_REGISTERED, {}}; }
+        for (std::size_t i = 0; i < in.size; ++i) { out.data[i] = {in.data[i], 50}; }
+        return Status::OK();
+    }
+    Status AsyncSend(const SealedGroup& group, const MemAddr&, const MemAddr&) noexcept override
+    {
+        ++calls;
+        lastSlots = group.slotCount;
+        return {failSend ? StatusCode::IO_ERROR : StatusCode::OK, {}};
+    }
+    Status CheckWritersStopped(WRGroupId) const override { std::abort(); }
+    Status Malloc(std::size_t, MemType, MemAddr&) override { std::abort(); }
+    Status Free(MemType, MemAddr&) override { std::abort(); }
+    Status Init(const IoLimits&, const ConnectionOptions&) override { std::abort(); }
+    Status Start(const BufferLayout&) override { std::abort(); }
+    Status Quiesce() override { std::abort(); }
+    Status Shutdown() override { std::abort(); }
+    Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) override { std::abort(); }
+    Status DeleteConnection(ConnectionId) override { std::abort(); }
+    Status PollQPEvent(QpEvent&) override { std::abort(); }
+    Status RegisterRegions(Range<const MemoryRegion>, std::vector<RegisteredMemory>&,
+                           std::vector<RegistrationOutcome>&) override { std::abort(); }
+    Status UnregisterRegions(Range<const RegisteredMemory>,
+                             std::vector<RegistrationOutcome>&) override { std::abort(); }
+};
+
+struct Storage final : Buffers, ResponseSlots {
+    bool failEncode{}, failBind{}, failSeal{}, failGroup{};
+    int remaining = 2048;
+    bool open{};
+    BufferLayout layout{};
+    std::vector<std::optional<CommandRecord>> pending{kSlotsPerGroup};
+    const BufferLayout& Layout() const override { return layout; }
+    Status AllocateSGEGroup(WorkerId w, OpenGroup& out) override
+    {
+        CHECK(!open);
+        if (failGroup) { return {StatusCode::RESOURCE_BUSY, {}}; }
+        open = true;
+        out = {w, 2, 3, -1};
+        return Status::OK();
+    }
+    Allocation AllocateSGEBuffer(OpenGroup& g, Range<Reservation> out) override
+    {
+        CHECK(open && out.size == 1);
+        if (!remaining) { return {{StatusCode::RESOURCE_BUSY, {}}, 0, true}; }
+        out.data[0] = {g.id, {g.wrGroupId, static_cast<SlotId>(++g.curAllocSlot)}, nullptr,
+                       nullptr, 0};
+        return {Status::OK(), 1, --remaining == 0};
+    }
+    Status PayloadLimit(Command, std::size_t mtu, std::size_t& n) const override
+    {
+        CHECK(mtu == 4096);
+        n = 7;
+        return Status::OK();
+    }
+    Status Encode(const SubBatch& b, const CommandMeta& meta, Range<const MrUse> mr,
+                  const Reservation& slot) override
+    {
+        CHECK(meta.path.connId == 41 && meta.id == slot.response.slotId);
+        if (b.request.command == Command::Load) { CHECK(mr.size == b.realIoNum); }
+        return {failEncode ? StatusCode::INVALID_ARGUMENT : StatusCode::OK, {}};
+    }
+    void Rollback(OpenGroup& g, Range<const Reservation> list) noexcept override
+    {
+        CHECK(open);
+        remaining += static_cast<int>(list.size);
+        g.curAllocSlot -= static_cast<std::int32_t>(list.size);
+        open = g.curAllocSlot != -1;
+    }
+    Status SealSGEGroup(OpenGroup& g, SealedGroup& out) override
+    {
+        CHECK(open);
+        if (failSeal) { return {StatusCode::IO_ERROR, {}}; }
+        out = {g.worker, g.id, g.wrGroupId, static_cast<std::size_t>(g.curAllocSlot + 1), nullptr};
+        open = false;
+        return Status::OK();
+    }
+    void ReleaseInflightWQE() noexcept override { ++remaining; }
+    Status CheckWritersStopped(WRGroupId) const override { std::abort(); }
+    Status ReleaseWRGroup(WRGroupId) override { std::abort(); }
+    Status Associate(SlotKey k, CommandRecord&& r) override
+    {
+        if (failBind) { return {StatusCode::INVALID_ARGUMENT, {}}; }
+        CHECK(!pending[k.slotId]);
+        pending[k.slotId].emplace(std::move(r));
+        return Status::OK();
+    }
+    CommandRecord Withdraw(SlotKey k) override { return Detach(k); }
+    bool NextPublished(std::size_t, std::size_t, std::int64_t&, ResponseView&) override
+    {
+        std::abort();
+    }
+    const CommandRecord& Lookup(SlotKey key) const override { return pending[key.slotId].value(); }
+    CommandRecord Detach(SlotKey key) override
+    {
+        auto& binding = pending[key.slotId];
+        auto r = std::move(binding.value());
+        binding.reset();
+        return r;
+    }
+    void MarkProcessed(SlotKey) override { std::abort(); }
+
+    void SimulateCompletion(Paths& cm)
+    {
+        for (auto& record : pending) {
+            if (record) {
+                cm.ReleaseQPInflight(std::move(record->debit));
+                record.reset();
+                ReleaseInflightWQE();
+            }
+        }
+    }
+};
+
+void Exercise()
+{
+    Paths cm;
+    Device dev;
+    Storage bm;
+    IoLimits limits{};
+    limits.batchIo = 16;
+    SendPipeline p(0, limits, cm, bm, bm, dev);
+    const PathRequest load{10, Command::Load, {}};
+    const PathRequest probe{10, Command::KeepAlive, Probe{10, {41, 3}}};
+    auto limit = p.GetBatchLimit(load);
+    CHECK(limit.limit == 7 && !cm.inflight);
+    CHECK(p.GetBatchLimit({10, Command::Exist, {}}).limit == 4 && cm.admin == 1);
+    CHECK(p.GetBatchLimit(probe).limit == 1 && cm.probes == 1);
+    cm.selection = Availability::NoPath;
+    CHECK(p.GetBatchLimit(load).availability == Availability::NoPath);
+    cm.selection = Availability::NoCredit;
+    CHECK(p.GetBatchLimit(load).availability == Availability::NoCredit);
+    cm.selection = Availability::Ready;
+    auto probeLimit = p.GetBatchLimit(probe);
+    cm.debit = Availability::StaleProbe;
+    CHECK(p.SubmitBatch(probeLimit, {probe, 0, {}, {}, 1},
+                        std::make_shared<SubBatchContext>()).state == SubmitState::SkipProbe);
+    auto submit = [&] {
+        ResolvedIo io[2]{};
+        auto ctx = std::make_shared<SubBatchContext>();
+        ctx->results.resize(2);
+        return p.SubmitBatch(limit, {load, 7, {}, {io, 2}, 2}, ctx);
+    };
+    cm.debit = Availability::NoCredit;
+    CHECK(submit().state == SubmitState::NoCredit);
+    cm.debit = Availability::Ready;
+    dev.lostConnection = true;
+    CHECK(submit().state == SubmitState::NoPath && !cm.inflight && !bm.open);
+    dev.lostConnection = false;
+    for (auto* fault : {&dev.failMr, &bm.failGroup, &bm.failEncode, &bm.failBind}) {
+        *fault = true;
+        CHECK(submit().state == SubmitState::RolledBack);
+        CHECK(cm.inflight == 0 && bm.remaining == 2048 && !bm.open && !dev.calls);
+        *fault = false;
+    }
+    CHECK(submit().state == SubmitState::Grouped);
+    CHECK(submit().state == SubmitState::Grouped);
+    CHECK(cm.inflight == 4 && bm.remaining == 2046);
+    bm.failSeal = true;
+    auto failed = p.Flush(FlushReason::NoPackableIoAfterRound);
+    CHECK(failed.state == FlushState::Reverted && failed.affected.size() == 2);
+    CHECK(cm.inflight == 0 && bm.remaining == 2048 && !bm.open && !dev.calls);
+    bm.failSeal = false;
+
+    for (std::size_t i = 0; i < kSlotsPerGroup; ++i) {
+        auto result = submit();
+        CHECK(result.state == SubmitState::Grouped);
+        if (i + 1 == kSlotsPerGroup) {
+            CHECK(result.flush.state == FlushState::HandedOff);
+            CHECK(result.flush.affected.size() == kSlotsPerGroup);
+        } else { CHECK(!dev.calls); }
+    }
+    CHECK(dev.calls == 1 && dev.lastSlots == 1024 && cm.inflight == 2048);
+    bm.SimulateCompletion(cm);
+    CHECK(bm.remaining == 2048 && !cm.inflight);
+
+    dev.failSend = true;
+    bm.remaining = 1;
+    auto last = submit();
+    CHECK(last.state == SubmitState::Grouped && last.flush.state == FlushState::HandedOff);
+    CHECK(!last.flush.status.ok() && dev.calls == 2 && !bm.remaining && cm.inflight == 2);
+    CHECK(submit().state == SubmitState::NoWqe && !bm.open);
+    CHECK(p.Flush(FlushReason::NoPackableIoAfterRound).state == FlushState::Empty);
+    CHECK(dev.calls == 2 && cm.inflight == 2);
+    bm.SimulateCompletion(cm);
+    CHECK(bm.remaining == 1 && cm.inflight == 0);
+    dev.failSend = false;
+    bm.remaining = 2;
+    CHECK(p.SubmitBatch(probeLimit, {probe, 0, {}, {}, 1},
+                        std::make_shared<SubBatchContext>()).state == SubmitState::Grouped);
+    const auto flushed = p.Flush(FlushReason::NoPackableIoAfterRound);
+    CHECK(flushed.state == FlushState::HandedOff && flushed.probes.size() == 1);
+    CHECK(dev.calls == 3 && dev.lastSlots == 1 && cm.inflight == 1);
+    bm.SimulateCompletion(cm);
+    CHECK(bm.remaining == 2 && cm.inflight == 0);
+}
+}  // namespace
+
+int main() { Exercise(); }
