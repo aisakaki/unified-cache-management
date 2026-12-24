@@ -1,0 +1,88 @@
+cmake_minimum_required(VERSION 3.18)
+project(kv21_contracts LANGUAGES CXX)
+
+# Standalone only. Does not configure any production/provider dependencies.
+set(KV21_MODULE "all" CACHE STRING "One module directory or all")
+set(modules view router scheduler worker connection buffer cpu npu completion pipeline)
+if(NOT KV21_MODULE STREQUAL "all" AND NOT KV21_MODULE IN_LIST modules)
+    message(FATAL_ERROR "Unknown KV21_MODULE: ${KV21_MODULE}")
+endif()
+
+# Keep the SDK out of the source tree. kv_client.h includes "kv_types.h" locally,
+# so both headers must come from one directory. Do not link against an 8-byte SDK.
+set(sdk_input "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+set(sdk16 "${CMAKE_CURRENT_BINARY_DIR}/sdk16")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${sdk_input}/kv_types.h" "${sdk_input}/kv_client.h")
+file(READ "${sdk_input}/kv_types.h" types)
+set(key_decl "constexpr std::size_t kCacheKeySizeBytes = ")
+string(REPLACE "${key_decl}8;" "${key_decl}16;" types16 "${types}")
+if(NOT types16 MATCHES "kCacheKeySizeBytes = 16;")
+    message(FATAL_ERROR "Unknown SDK key declaration. Review the northbound contract.")
+endif()
+# The standalone SDK has one writable context per submission (including the
+# reserved consistent read signature). Fail closed on changes to the upstream API.
+file(READ "${sdk_input}/kv_client.h" client)
+string(REGEX MATCHALL "const IoContext& context = [{][}]" parameters "${client}")
+list(LENGTH parameters parameter_count)
+if(NOT parameter_count EQUAL 5)
+    message(FATAL_ERROR "Review upstream IoContext parameters before adapting this SDK")
+endif()
+string(REPLACE "const IoContext& context = {}" "IoContext& context" api16 "${client}")
+string(REPLACE "// Reserved for now: no operation reads it yet."
+               "// In/out. If unspecified, return the selected published epoch here."
+               types16 "${types16}")
+file(GENERATE OUTPUT "${sdk16}/kv_client.h" CONTENT "${api16}")
+file(GENERATE OUTPUT "${sdk16}/kv_types.h" CONTENT "${types16}")
+add_library(kv21_common INTERFACE)
+target_compile_features(kv21_common INTERFACE cxx_std_17)
+target_include_directories(kv21_common INTERFACE include "${sdk16}")
+
+# Each TU contains exactly one include, without a PCH or unity build.
+function(kv21_probe target api)
+    set(probes)
+    foreach(header IN LISTS ARGN)
+        string(MAKE_C_IDENTIFIER "${target}_${header}" stem)
+        set(path "${CMAKE_CURRENT_BINARY_DIR}/${stem}.cc")
+        file(GENERATE OUTPUT "${path}" CONTENT "#include <${header}>\n")
+        list(APPEND probes "${path}")
+    endforeach()
+    add_library(${target} OBJECT ${probes})
+    target_link_libraries(${target} PRIVATE ${api})
+    set_target_properties(${target} PROPERTIES UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
+endfunction()
+
+kv21_probe(kv21_headers kv21_common kv_client.h kv_types.h kv21/base.h kv21/topology.h
+           kv21/path.h kv21/provider.h kv21/tasks.h kv21/dispatch.h kv21/wire.h)
+set(apis)
+foreach(module IN LISTS modules)
+    if(NOT KV21_MODULE STREQUAL "all" AND NOT KV21_MODULE STREQUAL module)
+        continue()
+    endif()
+    set(api kv21_${module}_api)
+    add_library(${api} INTERFACE)
+    target_link_libraries(${api} INTERFACE kv21_common)
+    target_include_directories(${api} INTERFACE ${module}/include)
+    list(APPEND apis ${api})
+    kv21_probe(kv21_${module}_public ${api} kv21/${module}.h)
+    set(private_headers detail.h)
+    if(module STREQUAL "npu")
+        list(APPEND private_headers device.h)
+    endif()
+    kv21_probe(kv21_${module}_private ${api} ${private_headers})
+    target_include_directories(kv21_${module}_private PRIVATE ${module})
+    add_custom_target(kv21_${module} DEPENDS kv21_${module}_public kv21_${module}_private)
+endforeach()
+
+if(KV21_MODULE STREQUAL "all")
+    add_library(kv21_contracts OBJECT checks/contracts.cc checks/northbound.cc)
+    target_include_directories(kv21_contracts PRIVATE .)
+    target_link_libraries(kv21_contracts PRIVATE ${apis})
+    add_executable(kv21_contract_test checks/contract_test.cc)
+    target_link_libraries(kv21_contract_test PRIVATE kv21_common)
+    enable_testing()
+    add_test(NAME kv21_contract_test COMMAND kv21_contract_test)
+    # Negative probe. Its explicit build MUST fail to link until real code exists.
+    add_executable(kv21_missing EXCLUDE_FROM_ALL checks/missing.cc)
+    target_link_libraries(kv21_missing PRIVATE kv21_worker_api)
+endif()
