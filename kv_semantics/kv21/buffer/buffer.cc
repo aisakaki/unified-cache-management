@@ -4,6 +4,7 @@
 #include "kv21/codec.h"
 #include <limits>
 #include <new>
+#include <thread>
 
 namespace kv::v21 {
 namespace {
@@ -71,9 +72,6 @@ Status BufferManager::Init(const IoLimits& opts)
         s.wrGroupBitmap = std::make_unique<std::atomic<std::uint64_t>[]>(s.words);
         for (std::size_t i = 0; i < s.words; ++i) { s.wrGroupBitmap[i].store(0); }
         s.responses = std::make_unique<State::HostResponseGroup[]>(layout.wrGroupCount);
-        for (std::size_t i = 0; i < layout.wrGroupCount; ++i) {
-            s.responses[i].bindings.resize(kSlotsPerGroup);
-        }
         auto rc = s.provider.Malloc(layout.groupCount * sizeof(SGEGroup), MemType::Mirror,
                                     layout.mirrorAddr);
         if (!rc.ok()) { return fail(std::move(rc)); }
@@ -216,18 +214,24 @@ bool BufferManager::State::IsOpen(const OpenGroup& g) const noexcept
            Get<std::uint16_t>(Send(g.id).meta + kCountOffset) == g.curAllocSlot + 1;
 }
 
-Status BufferManager::State::ConsumeInflightWQE(std::size_t n, bool& exhausted)
+bool BufferManager::State::ConsumeInflightWQE(std::size_t n, bool nonempty, bool& exhausted)
 {
-    auto available = availableInflightWQE.load(std::memory_order_relaxed);
-    while (available >= n) {
+    auto available = availableInflightWQE.load(std::memory_order_acquire);
+    for (;;) {
+        if (available < n) {
+            // A different Worker may have taken the last credit. Let our producer
+            // publish its current group before waiting, without dropping this batch.
+            if (!available && nonempty) { return false; }
+            std::this_thread::yield();
+            available = availableInflightWQE.load(std::memory_order_acquire);
+            continue;
+        }
         if (availableInflightWQE.compare_exchange_weak(available, available - n,
                                                        std::memory_order_acq_rel)) {
             exhausted = available == n;
-            return Status::OK();
+            return true;
         }
     }
-    exhausted = available == 0;
-    return Busy("WQE shortage");
 }
 
 Allocation BufferManager::AllocateSGEBuffer(OpenGroup& g, Range<Reservation> out)
@@ -238,8 +242,9 @@ Allocation BufferManager::AllocateSGEBuffer(OpenGroup& g, Range<Reservation> out
     const auto count = std::min(out.size, kSlotsPerGroup - first);
     if (!count) { return {Busy("group full"), 0, false}; }
     bool exhausted = false;
-    auto rc = s.ConsumeInflightWQE(count, exhausted);
-    if (!rc.ok()) { return {std::move(rc), 0, exhausted}; }
+    if (!s.ConsumeInflightWQE(count, first != 0, exhausted)) {
+        return {{StatusCode::IN_PROGRESS, {}}, 0, true};
+    }
     auto& group = s.Send(g.id);
     auto& response = codec::Group(s.layout, g.wrGroupId);
     const auto address = Get<std::uint64_t>(group.meta + 8);
@@ -267,7 +272,7 @@ void BufferManager::Rollback(OpenGroup& g, Range<const Reservation> tail) noexce
     for (std::size_t i = 0; i < tail.size; ++i) {
         const auto& r = tail.data[i];
         if (r.sendGroup != g.id || r.response.wrGroupId != g.wrGroupId ||
-            r.response.slotId != start + i || s.responses[g.wrGroupId].bindings[start + i]) {
+            r.response.slotId != start + i) {
             return;
         }
     }
@@ -292,9 +297,7 @@ Status BufferManager::SealSGEGroup(OpenGroup& g, SealedGroup& out)
     if (!s.IsOpen(g) || g.curAllocSlot < 0) { return Invalid("group empty or not owned"); }
     auto& response = s.responses[g.wrGroupId];
     const auto n = static_cast<std::size_t>(g.curAllocSlot + 1);
-    for (std::size_t i = 0; i < n; ++i) {
-        if (!response.bindings[i]) { return Invalid("unbound response slot"); }
-    }
+    // The producer must associate every slot with completion before sealing.
     auto& image = s.Send(g.id);
     Put(image.meta + 2, std::uint16_t{1});
     out = {g.worker, g.id, g.wrGroupId, n, &image};
@@ -331,27 +334,17 @@ Status BufferManager::ReleaseWRGroup(WRGroupId group)
     return Status::OK();
 }
 
-Status BufferManager::Associate(SlotKey key, CommandRecord&& record)
+bool BufferManager::IsReserved(SlotKey key) const
 {
-    auto& s = *state_;
+    const auto& s = *state_;
     const auto id = key.wrGroupId;
+    // The sole producer owns the unpublished group and its mutable slot count.
     if (!s.initialized || id >= s.layout.wrGroupCount || key.slotId >= kSlotsPerGroup ||
-        !record.batch || !record.debit.pin || s.responses[id].published.load() ||
-        key.slotId >= Get<std::uint16_t>(codec::Group(s.layout, id).meta + kCountOffset)) {
-        return Invalid("association needs a reserved slot and a valid debit");
+        !(s.wrGroupBitmap[id / 64].load(std::memory_order_acquire) & Bit(id)) ||
+        s.responses[id].published.load(std::memory_order_acquire)) {
+        return false;
     }
-    auto& binding = s.responses[id].bindings[key.slotId];
-    if (binding) { return Invalid("slot already bound"); }
-    record.batch->response = key;
-    binding.emplace(std::move(record));
-    return Status::OK();
-}
-
-CommandRecord BufferManager::Withdraw(SlotKey key)
-{
-    auto record = Detach(key);
-    record.batch->response.reset();
-    return record;
+    return key.slotId < Get<std::uint16_t>(codec::Group(s.layout, id).meta + kCountOffset);
 }
 
 bool BufferManager::NextPublished(std::size_t scanner, std::size_t scanners,
@@ -372,19 +365,6 @@ bool BufferManager::NextPublished(std::size_t scanner, std::size_t scanners,
         return true;
     }
     return false;
-}
-
-const CommandRecord& BufferManager::Lookup(SlotKey key) const
-{
-    return state_->responses[key.wrGroupId].bindings[key.slotId].value();
-}
-
-CommandRecord BufferManager::Detach(SlotKey key)
-{
-    auto& slot = state_->responses[key.wrGroupId].bindings[key.slotId];
-    auto saved = std::move(slot.value());
-    slot.reset();
-    return saved;
 }
 
 void BufferManager::MarkProcessed(SlotKey key)

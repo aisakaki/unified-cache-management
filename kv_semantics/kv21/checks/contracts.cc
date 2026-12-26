@@ -8,12 +8,15 @@ namespace kv::v21 {
 static_assert(std::is_convertible_v<Scheduler*, KvClient*>);
 static_assert(std::is_convertible_v<ConnectionManager*, SnapshotSource*>);
 static_assert(std::is_convertible_v<Worker*, ViewListener*>);
-static_assert(std::is_convertible_v<BufferManager*, ResponseSlots*>);
+static_assert(!std::is_convertible_v<BufferManager*, ResponseSlots*>);
+static_assert(std::is_convertible_v<BufferManager*, Buffers*>);
+static_assert(std::is_convertible_v<WriteRspLooper*, ResponseSlots*>);
+static_assert(!std::is_abstract_v<WriteRspLooper> && !std::is_abstract_v<SendPipeline>);
 static_assert(std::is_convertible_v<Router::Builder*, RouteBuilder*>);
 static_assert(std::is_constructible_v<ConnectionManager, Provider&, Worker&>);
-static_assert(std::is_constructible_v<WriteRspLooper, BufferManager&, ConnectionManager&, BufferManager&>);
+static_assert(std::is_constructible_v<WriteRspLooper, ConnectionManager&, BufferManager&>);
 static_assert(std::is_constructible_v<SendPipeline, WorkerId, const IoLimits&, ConnectionManager&,
-                                      BufferManager&, BufferManager&, Provider&>);
+                                      BufferManager&, WriteRspLooper&, Provider&>);
 static_assert(std::is_constructible_v<Scheduler, InstanceServices&, ConnectionManager&, Worker&, Provider&>);
 static_assert(std::is_constructible_v<ViewManager, Router::Builder&, LocalViewExchange*>);
 static_assert(std::is_convertible_v<SendPipeline*, BatchSender*>);
@@ -40,7 +43,22 @@ static_assert(std::is_same_v<decltype(RingPosition::groupId), GroupId>);
 static_assert(std::is_same_v<decltype(SlotKey::wrGroupId), std::uint32_t>);
 static_assert(std::is_same_v<decltype(SlotKey::slotId), std::uint16_t>);
 static_assert(kSlotsPerGroup == 1024 && kResponseRatio == 4);
-static_assert(std::is_same_v<decltype(std::declval<ResponseSlots&>().Detach({})), CommandRecord>);
+static_assert(std::is_same_v<decltype(&Worker::Start),
+                             Status (Worker::*)(const IoLimits&, SchedulerEvents&,
+                                                std::vector<std::unique_ptr<BatchSender>>)>);
+static_assert(std::is_same_v<decltype(&BatchSender::SubmitBatch),
+                             SubmitResult (BatchSender::*)(const SubBatch&, const BatchRef&)>);
+static_assert(std::is_same_v<decltype(&BatchSender::CancelSelection),
+                             void (BatchSender::*)() noexcept>);
+static_assert(std::is_same_v<decltype(&ResponseSlots::Associate),
+                             Status (ResponseSlots::*)(SlotKey, CommandRecord&&)>);
+static_assert(std::is_same_v<decltype(std::declval<ResponseSlots&>().Withdraw({})), CommandRecord>);
+static_assert(std::is_same_v<decltype(&Buffers::IsReserved), bool (Buffers::*)(SlotKey) const>);
+template<class T, class = void>
+struct ExposesPath : std::false_type {};
+template<class T>
+struct ExposesPath<T, std::void_t<decltype(std::declval<T&>().path)>> : std::true_type {};
+static_assert(!ExposesPath<BatchLimit>::value && !ExposesPath<SubBatch>::value);
 static_assert(std::is_same_v<decltype(std::declval<SnapshotSource&>().GetSnapshot(
                                  kInvalidEpoch, std::declval<SnapshotRef&>())), Status>);
 static_assert(std::is_same_v<decltype(InputRequest::context), IoContext>);

@@ -15,11 +15,12 @@ public:
 };
 class BlockedSender final : public BatchSender {
 public:
-    BatchLimit GetBatchLimit(const PathRequest& request) override
+    BatchLimit GetBatchLimit(const PathRequest&) override
     {
-        return {Availability::NoCredit, std::nullopt, request, 0, 0, std::nullopt};
+        return {Availability::NoCredit, 0, std::nullopt};
     }
-    SubmitResult SubmitBatch(const BatchLimit&, const SubBatch&, const BatchRef&) override
+    void CancelSelection() noexcept override {}
+    SubmitResult SubmitBatch(const SubBatch&, const BatchRef&) override
     {
         return {SubmitState::NoCredit, Status::Error(StatusCode::RESOURCE_BUSY, "injected"), {}};
     }
@@ -48,8 +49,8 @@ int main()
     BlockedSender blocked;
     BatchSender& port = blocked;
     const auto limit = port.GetBatchLimit({10, Command::Load, std::nullopt});
-    if (limit.availability != Availability::NoCredit || limit.path || limit.limit != 0) { return 2; }
-    if (port.SubmitBatch(limit, {}, {}).state != SubmitState::NoCredit) { return 3; }
+    if (limit.availability != Availability::NoCredit || limit.limit != 0) { return 2; }
+    if (port.SubmitBatch({}, {}).state != SubmitState::NoCredit) { return 3; }
     for (auto reason : {FlushReason::GroupFull, FlushReason::NoPackableIoAfterRound,
                         FlushReason::InstanceWqeExhausted}) {
         if (port.Flush(reason).state != FlushState::Reverted) { return 4; }

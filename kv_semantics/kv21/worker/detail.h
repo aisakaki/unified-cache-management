@@ -20,7 +20,7 @@ struct Worker::State {
         bool rechecking{};  // Only the owning WorkerLooper writes this.
         std::size_t isolateThrough{};  // End of never-grouped IO needing per-entry validation.
         std::optional<SliceState> probeState;  // Guarded by SubTask::progressLock.
-        std::vector<ConnectionId> reported;   // CompletionLooper only.
+        std::vector<BatchRef> reported;   // CompletionLooper only.
         // A returned result can be consumed before the entire WRGroup is safe.
         std::vector<BatchRef> waitingForWriters;
         SubTask& Sub() const { return *source.owner->subTasks[source.index]; }
@@ -45,7 +45,7 @@ struct Worker::State {
         using QueueList = std::vector<std::shared_ptr<NodeQueue>>;
         std::shared_ptr<const QueueList> assigned;  // Atomic publication on view update.
         QueueList subTaskQueueList;  // Private shuffled traversal order.
-        BatchSender* pipeline{};
+        std::unique_ptr<BatchSender> pipeline;
         std::mt19937 random;
         // The context is owned by each source until the seal/handoff report arrives.
         std::unordered_map<SubBatchContext*, std::vector<ItemRef>> grouped;
@@ -87,7 +87,7 @@ struct Worker::State {
     void CompletionLooper();
     bool Collect(Item&);
     static void Backfill(SubTaskRef, const BatchSlice&);
-    static void Expire(Item&, std::vector<PathId>&);
+    static void Expire(Item&, std::vector<BatchRef>&);
 };
 
 }  // namespace kv::v21

@@ -313,7 +313,10 @@ bool Scheduler::State::Retire(const TaskRef& task)
     return true;
 }
 bool Scheduler::TryRetireHead(const TaskRef& task) { return state_->Retire(task); }
-Status Scheduler::DisconnectTimedOut(PathId path) { return state_->services.DisconnectTimedOut(path); }
+Status Scheduler::DisconnectTimedOut(const BatchRef& batch)
+{
+    return state_->services.DisconnectTimedOut(batch);
+}
 void Scheduler::CompleteSubTask(SubTaskRef ref) { state_->Complete(std::move(ref)); }
 
 void Scheduler::State::Complete(SubTaskRef ref)

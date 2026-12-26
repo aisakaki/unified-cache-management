@@ -4,7 +4,13 @@
 #include <atomic>
 
 namespace kv::v21 {
+class CpuProvider;
+class NpuProvider;
+
 struct LabControls {
+    static Status InjectEvent(CpuProvider&, QpEvent);
+    static Status InjectEvent(NpuProvider&, QpEvent);
+
     std::atomic<std::uint32_t> delayMs{0};
     std::atomic<bool> pauseSender{false};
     std::atomic<std::size_t> failAsyncAt{0}, senderPaused{0};
@@ -50,6 +56,6 @@ protected:
     virtual void ReleaseRead(const SealedGroup&, RingBuffer&) = 0;
 private:
     void Sender(std::size_t);
-    void Consume(const SealedGroup&);
+    void Consume(const SealedGroup&, std::size_t sender);
 };
 }  // namespace kv::v21

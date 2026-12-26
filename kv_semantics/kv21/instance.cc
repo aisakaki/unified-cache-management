@@ -17,7 +17,7 @@ Instance::Instance(std::unique_ptr<Provider> p, std::unique_ptr<LocalViewExchang
                    ReferenceOptions opts)
     : options_(std::move(opts)), provider_(std::move(p)), exchange_(std::move(exchange)),
       buffers_(Require(provider_)), connections_(*provider_,transport_),
-      responses_(buffers_,connections_,buffers_), views_(routes_,exchange_.get()),
+      responses_(connections_,buffers_), views_(routes_,exchange_.get()),
       scheduler_(*this,connections_,transport_,*provider_)
 {}
 Instance::~Instance()
@@ -26,7 +26,11 @@ Instance::~Instance()
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 KvClient& Instance::Client() noexcept { return scheduler_; }
-Status Instance::DisconnectTimedOut(PathId path) { return connections_.DisconnectTimedOut(path); }
+Status Instance::DisconnectTimedOut(const BatchRef& batch)
+{
+    if (!batch || !batch->timeoutPath) { return Invalid("no submitted timeout target"); }
+    return connections_.DisconnectTimedOut(*batch->timeoutPath);
+}
 Status Instance::GetSnapshotForTest(std::uint64_t epoch, SnapshotRef& out) const
 {
     return connections_.GetSnapshot(epoch,out);
@@ -97,16 +101,17 @@ Status Instance::Start(const KvClientConfig& cfg, SchedulerEvents& events)
         status = provider_->Start(buffers_.Layout());
         if (!status.ok()) return unwind(status);
         stage_ = 3;
-        std::vector<BatchSender*> senders;
-        for (std::size_t i=0; i<buffers_.Layout().rings.size(); ++i) {
-            pipelines_.push_back(std::make_unique<SendPipeline>(
-                i,limits,connections_,buffers_,buffers_,*provider_));
-            senders.push_back(pipelines_.back().get());
-        }
-        status = transport_.Start(limits,events,{senders.data(),senders.size()});
+        // Allocate the completion table before a Worker can bind its first slot.
+        status = responses_.Start(options_.scanners);
         if (!status.ok()) return unwind(status);
         stage_ = 4;
-        status = responses_.Start(options_.scanners);
+        std::vector<std::unique_ptr<BatchSender>> senders;
+        senders.reserve(buffers_.Layout().rings.size());
+        for (const auto& ring : buffers_.Layout().rings) {
+            senders.push_back(std::make_unique<SendPipeline>(
+                ring.worker, limits, connections_, buffers_, responses_, *provider_));
+        }
+        status = transport_.Start(limits, events, std::move(senders));
         if (!status.ok()) return unwind(status);
         stage_ = 5;
         status = connections_.Start(links);
@@ -141,7 +146,7 @@ Status Instance::Stop()
         status = connections_.StopProbes();
         if (!status.ok()) return status;
     }
-    if (stage_ >= 4) {
+    if (stage_ >= 5) {
         // Keep response scanning and device emulation alive until Worker can release its pins.
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         do {
@@ -151,8 +156,7 @@ Status Instance::Stop()
         } while (std::chrono::steady_clock::now() < deadline);
         if (!status.ok()) return status;
     }
-    pipelines_.clear();
-    if (stage_ >= 5 && !(status = responses_.Stop()).ok()) return status;
+    if (stage_ >= 4 && !(status = responses_.Stop()).ok()) return status;
     if (stage_ >= 6 && !(status = connections_.Stop()).ok()) return status;
     if (stage_ >= 3 && !(status = provider_->Quiesce()).ok()) return status;
     if (stage_ >= 2 && !(status = buffers_.Shutdown()).ok()) return status;

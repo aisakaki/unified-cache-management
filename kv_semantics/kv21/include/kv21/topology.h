@@ -3,7 +3,6 @@
 #pragma once
 
 #include "kv21/base.h"
-#include <algorithm>
 
 namespace kv::v21 {
 
@@ -48,13 +47,8 @@ struct ViewConfig {
     std::chrono::minutes refreshInterval;
     std::chrono::minutes refreshTimeout;
 };
-// Endpoints are a set. A publisher may reorder them during a refresh.
-inline bool SameEndpoint(const NodeEndpoint& a, const NodeEndpoint& b)
-{
-    return a.ip == b.ip && a.port == b.port && a.protocol == b.protocol &&
-           a.numaNode == b.numaNode && a.hcaName == b.hcaName && a.hcaPort == b.hcaPort &&
-           a.attrs == b.attrs;
-}
+
+bool SameEndpoint(const NodeEndpoint& a, const NodeEndpoint& b);
 
 struct SnapshotDiff {
     std::vector<NodeView> addViews;
@@ -78,42 +72,10 @@ struct Snapshot {
     GlobalEpoch globalEpoch;
     GlobalView view;
     std::shared_ptr<const Routes> router;
-    Status Compare(const Snapshot& previous, SnapshotDiff& out) const
-    {
-        SnapshotDiff diff;
-        for (const auto& item : view.nodeViews) {
-            const auto& node = item.second;
-            const auto it = previous.view.nodeViews.find(item.first);
-            if (it == previous.view.nodeViews.end()) {
-                diff.addViews.push_back(node);
-                continue;
-            }
-            const auto& old = it->second;
-            if (old.nodeType != node.nodeType ||
-                !std::is_permutation(old.endpoints.begin(), old.endpoints.end(),
-                                     node.endpoints.begin(), node.endpoints.end(), SameEndpoint)) {
-                diff.updateViews.push_back(node);
-            }
-        }
-        for (const auto& item : previous.view.nodeViews) {
-            if (!view.nodeViews.count(item.first)) { diff.deleteNodeIds.push_back(item.first); }
-        }
-        out = std::move(diff);
-        return Status::OK();
-    }
-    Status RouteKeys(KvnsId ns, Range<const ResolvedKey> keys, std::vector<NodeId>& out) const
-    {
-        if (!router) { return Status::Error(StatusCode::NOT_INITIALIZED, "no snapshot routes"); }
-        return router->RouteKeys(ns, keys, out);
-    }
+    Status Compare(const Snapshot& previous, SnapshotDiff& out) const;
+    Status RouteKeys(KvnsId, Range<const ResolvedKey>, std::vector<NodeId>&) const;
     // Only mutable before publication. The post-publication writer is not specified.
-    Status SetNodeViewState(NodeId id, NodeState state)
-    {
-        auto it = view.nodeViews.find(id);
-        if (it == view.nodeViews.end()) { return Status::Error(StatusCode::NOT_FOUND, "node"); }
-        it->second.state = state;
-        return Status::OK();
-    }
+    Status SetNodeViewState(NodeId, NodeState);
 };
 using SnapshotRef = std::shared_ptr<const Snapshot>;
 class ViewListener {

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <new>
 #include <thread>
+#include <type_traits>
 
 namespace {
 using namespace kv;
@@ -43,41 +44,39 @@ struct Paths final : PathControl {
                                    TimePoint, QpDebit&) override { std::abort(); }
 };
 
-struct Slots final : ResponseSlots, Buffers {
+static_assert(std::is_base_of_v<ResponseSlots, WriteRspLooper>);
+
+// The fake exposes only physical response state. Completion must own every debit.
+struct Slots final : Buffers {
+    explicit Slots(bool manual = true) : manualScan(manual) { layout.wrGroupCount = 1; }
+    BufferLayout layout{};
     WRGroup wr{};
-    std::array<std::optional<CommandRecord>, 2> commands;
+    const bool manualScan;
+    const std::thread::id caller{std::this_thread::get_id()};
+    std::atomic<bool> published{false};
     std::size_t settled{};
     std::size_t wqe{};
     std::size_t released{};
     std::byte flags[128]{};
     bool stopped{};
-    Status Associate(SlotKey, CommandRecord&&) override { std::abort(); }
-    CommandRecord Withdraw(SlotKey) override { std::abort(); }
+    bool IsReserved(SlotKey key) const override
+    {
+        return key.wrGroupId == 0 && key.slotId < 2 && !published.load();
+    }
     bool NextPublished(std::size_t scanner, std::size_t count, std::int64_t& cursor,
                        ResponseView& out) override
     {
         CHECK(scanner == 0 && count == 1);
-        if (released) { return false; }
+        if (manualScan && caller != std::this_thread::get_id()) { return false; }
+        if (!published.load() || released) { return false; }
         cursor = 0;
         out = {0, 2, settled, &wr, flags};
         return true;
     }
-    const CommandRecord& Lookup(SlotKey key) const override
-    {
-        CHECK(!released && key.wrGroupId == 0 && key.slotId < 2);
-        return commands[key.slotId].value();
-    }
-    CommandRecord Detach(SlotKey key) override
-    {
-        auto& old = commands[key.slotId];
-        auto r = std::move(old.value());
-        old.reset();
-        return r;
-    }
     void MarkProcessed(SlotKey key) override
     {
         auto bit = std::byte(1U << key.slotId);
-        CHECK((flags[0] & bit) == std::byte{} && !commands[key.slotId]);
+        CHECK((flags[0] & bit) == std::byte{});
         flags[0] |= bit;
         ++settled;
     }
@@ -95,7 +94,7 @@ struct Slots final : ResponseSlots, Buffers {
         return Status::OK();
     }
 
-    const BufferLayout& Layout() const override { std::abort(); }
+    const BufferLayout& Layout() const override { return layout; }
     Status AllocateSGEGroup(WorkerId, OpenGroup&) override { std::abort(); }
     Allocation AllocateSGEBuffer(OpenGroup&, Range<Reservation>) override { std::abort(); }
     Status PayloadLimit(Command, std::size_t, std::size_t&) const override { std::abort(); }
@@ -104,33 +103,83 @@ struct Slots final : ResponseSlots, Buffers {
     void Rollback(OpenGroup&, Range<const Reservation>) noexcept override { std::abort(); }
     Status SealSGEGroup(OpenGroup&, SealedGroup&) override { std::abort(); }
 
-    BatchRef Register(SlotId slot, std::uint8_t n)
+    static CommandRecord Record(std::uint8_t n)
     {
         auto batch = std::make_shared<SubBatchContext>();
         batch->results.resize(n);
-        batch->response = SlotKey{0, slot};
+        QpDebit token;
+        token.pin = Pin();
+        token.path = {41, 2};
+        token.ioNum = n;
+        return {std::move(token), Command::Exist, std::move(batch), {}};
+    }
+
+    BatchRef Register(ResponseSlots& bindings, SlotId slot, std::uint8_t n)
+    {
         auto* m = wr.slots[slot].meta;
         codec::Put(m, slot);
         codec::Put(m + 3, ConnectionId{41});
         codec::Put(m + 5, QpId{2});
         codec::Put(m + 6, n);
-        QpDebit token;
-        token.pin = Pin();
-        token.path = {41, 2};
-        token.ioNum = n;
-        commands[slot].emplace(CommandRecord{std::move(token), Command::Exist, batch, {}});
+        auto record = Record(n);
+        auto batch = record.batch;
+        CHECK(bindings.Associate({0, slot}, std::move(record)).ok());
+        CHECK(!record.debit.pin && !record.batch);
+        CHECK(batch->response && batch->response->slotId == slot && batch->response->wrGroupId == 0);
         return batch;
     }
 };
+
+void AssociationOwnership()
+{
+    Slots bm;
+    Paths cm;
+    WriteRspLooper loop(cm, bm);
+    auto record = Slots::Record(2);
+    const SlotKey key{0, 0};
+    CHECK(!loop.Associate(key, std::move(record)).ok());
+    bm.layout.wrGroupCount = 0;
+    CHECK(!loop.Start(1).ok());
+    bm.layout.wrGroupCount = 1;
+    CHECK(loop.Start(1).ok());
+    CHECK(!loop.Associate({1, 0}, std::move(record)).ok());
+    CHECK(!loop.Associate({0, 2}, std::move(record)).ok());
+    CHECK(!loop.Associate({0, 1024}, std::move(record)).ok());
+    CHECK(record.debit.pin && record.batch && !record.batch->response);
+    auto first = bm.Register(loop, 0, 2);
+    CHECK(!loop.Associate(key, std::move(record)).ok());
+    CHECK(record.debit.pin && record.batch && !record.batch->response);
+    CHECK(loop.Stop().code == StatusCode::RESOURCE_BUSY);
+    std::weak_ptr<SubBatchContext> retained = first;
+    first.reset();
+    CHECK(!retained.expired());
+    {
+        auto withdrawn = loop.Withdraw(key);
+        CHECK(withdrawn.batch == retained.lock() && !withdrawn.batch->response);
+        CHECK(withdrawn.debit.pin && withdrawn.debit.ioNum == 2);
+        CHECK(!loop.Withdraw(key).debit.pin);
+    }
+    CHECK(retained.expired());
+    CHECK(loop.Associate(key, std::move(record)).ok());
+    CHECK(loop.Withdraw(key).debit.pin);
+    CHECK(!bm.wqe && !cm.calls && !bm.settled && !bm.released);
+    CHECK(loop.Stop().ok());
+    CHECK(loop.Start(1).ok() && loop.Stop().ok());
+}
 
 void Exercise()
 {
     Slots bm;
     Paths cm;
-    WriteRspLooper loop(bm, cm, bm);
+    WriteRspLooper loop(cm, bm);
     CHECK(!loop.Start(0).ok());
-    auto first = bm.Register(0, 2);
-    auto second = bm.Register(1, 3);
+    CHECK(loop.Start(1).ok() && !loop.Start(1).ok());
+    auto first = bm.Register(loop, 0, 2);
+    auto second = bm.Register(loop, 1, 3);
+    bm.published.store(true);
+    CHECK(!loop.Withdraw({0, 1}).debit.pin);  // No withdrawal after publication.
+    auto late = Slots::Record(3);
+    CHECK(!loop.Associate({0, 1}, std::move(late)).ok() && late.debit.pin && late.batch);
     CHECK(!loop.ScanOnce(1).ok() && loop.ScanOnce(0).ok());
     CHECK(!first->completed && !second->completed && !cm.calls);
     IoResult results[] = {{StatusCode::OK, true, {}}, {StatusCode::OK, false, {}},
@@ -140,6 +189,7 @@ void Exercise()
     CHECK(!codec::Publish(response, StatusCode::IO_ERROR));
     CHECK(loop.ScanOnce(0).ok() && loop.ScanOnce(0).ok());
     CHECK(second->completed && !first->completed && !second->writersStopped);
+    CHECK(!second->response && first->response);
     CHECK(second->commandStatus == StatusCode::PARTIAL_FAILED);
     CHECK(second->results[0].exists == true && second->results[1].exists == false);
     CHECK(second->results[2].code == StatusCode::NOT_FOUND);
@@ -150,7 +200,8 @@ void Exercise()
     CHECK(!loop.ScanOnce(0).ok() && cm.calls == 1 && bm.wqe == 1);
     codec::Put(error.meta + 5, QpId{2});
     CHECK(loop.ScanOnce(0).code == StatusCode::IN_PROGRESS);
-    CHECK(first->completed && !first->writersStopped);
+    CHECK(first->completed && !first->response && !first->writersStopped);
+    CHECK(loop.Stop().code == StatusCode::RESOURCE_BUSY);
     CHECK(first->results[0].code == StatusCode::CONNECTION_ERROR);
     CHECK(first->results[1].code == StatusCode::CONNECTION_ERROR);
     CHECK(cm.calls == 2 && cm.returned == 5 && bm.wqe == 2 && !bm.released);
@@ -168,11 +219,12 @@ void Exercise()
 // assert that a disk DMA and a host writer can use the same mechanism.
 static void ConcurrentPublication()
 {
-    Slots bm;
+    Slots bm(false);
     Paths cm;
-    WriteRspLooper loop(bm, cm, bm);
-    auto a = bm.Register(0, 1);
-    auto b = bm.Register(1, 1);
+    WriteRspLooper loop(cm, bm);
+    CHECK(loop.Start(1).ok());
+    auto a = bm.Register(loop, 0, 1);
+    auto b = bm.Register(loop, 1, 1);
     bm.stopped = true;
     // Finish both writers before enabling reclamation. The observer never
     // publishes the second response until the first slot's writers have joined.
@@ -180,7 +232,7 @@ static void ConcurrentPublication()
     auto writer = [&](StatusCode code) {
         if (codec::Publish(bm.wr.slots[0], code)) { ++wins; }
     };
-    CHECK(loop.Start(1).ok());
+    bm.published.store(true);
     std::thread t1(writer, StatusCode::IO_ERROR);
     std::thread t2(writer, StatusCode::CONNECTION_ERROR);
     t1.join();
@@ -201,6 +253,7 @@ static void ConcurrentPublication()
 
 int main()
 {
+    AssociationOwnership();
     Exercise();
     ConcurrentPublication();
 }

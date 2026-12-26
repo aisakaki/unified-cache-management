@@ -62,9 +62,9 @@ struct SchedulerStub final : SchedulerEvents {
         REQUIRE(source.owner->remaining.fetch_sub(1) > 0);
         ++notifications;
     }
-    Status DisconnectTimedOut(PathId path) override
+    Status DisconnectTimedOut(const BatchRef& batch) override
     {
-        REQUIRE(path.connId == 41 && path.qpId == 2);
+        REQUIRE(batch && !batch->results.empty());
         ++disconnects;
         return Status::OK();
     }
@@ -88,6 +88,8 @@ struct SenderStub final : BatchSender {
     std::vector<std::vector<std::uint32_t>> inputs;
     std::atomic<Availability> available{Availability::Ready};
     std::atomic<unsigned> lookups{0};
+    std::atomic<bool> holdSelection{false}, paused{false};
+    std::atomic<unsigned> canceled{0};
     std::atomic<unsigned> submitted{0};
     std::atomic<unsigned> probes{0};
     std::atomic<unsigned> flushes{0};
@@ -99,21 +101,49 @@ struct SenderStub final : BatchSender {
     std::optional<std::uint32_t> badOffset;
     NodeId expected{10};
 
+    std::thread::id owner;
+    bool selected{};
+    std::atomic<unsigned>* destroyed{};
+    ~SenderStub() override
+    {
+        REQUIRE(!selected && pending.empty());
+        if (destroyed) { ++*destroyed; }
+    }
+    void CheckOwner()
+    {
+        if (owner == std::thread::id{}) { owner = std::this_thread::get_id(); }
+        REQUIRE(owner == std::this_thread::get_id());
+    }
+    void CancelSelection() noexcept override
+    {
+        CheckOwner();
+        REQUIRE(selected);
+        selected = false;
+        ++canceled;
+    }
     BatchLimit GetBatchLimit(const PathRequest& request) override
     {
         REQUIRE(request.node == expected);
         ++lookups;
-        SelectedPath path{};
-        path.id = {41, 2};
-        return {available.load(), path, request, limit, limit, std::nullopt};
+        CheckOwner();
+        REQUIRE(!selected);
+        const auto status = available.load();
+        selected = status == Availability::Ready;
+        if (selected && holdSelection) {
+            paused = true;
+            Await([&] { return !holdSelection; });
+        }
+        return {status, selected ? limit : 0, std::nullopt};
     }
-    SubmitResult SubmitBatch(const BatchLimit&, const SubBatch& batch, const BatchRef& ref) override
+    SubmitResult SubmitBatch(const SubBatch& batch, const BatchRef& ref) override
     {
         ++submitted;
-        REQUIRE(ref->originalPath && ref->originalPath->id.connId == 41);
+        CheckOwner();
+        REQUIRE(selected);
+        selected = false;
         REQUIRE(ref->results.size() == batch.io.size);
         if (failOnce.exchange(false)) {
-            return {SubmitState::NoWqe, Status::Error(StatusCode::RESOURCE_BUSY, "WQE injected"), {}};
+            return {SubmitState::RolledBack, Status::Error(StatusCode::RESOURCE_BUSY, "ring full"), {}};
         }
         if (batch.request.probe) {
             REQUIRE(batch.realIoNum == 1 && batch.io.size == 0);
@@ -146,7 +176,8 @@ struct SenderStub final : BatchSender {
     }
     FlushReport Flush(FlushReason reason) override
     {
-        REQUIRE(reason == FlushReason::NoPackableIoAfterRound);
+        CheckOwner();
+        REQUIRE(!selected && reason == FlushReason::NoPackableIoAfterRound);
         std::lock_guard<std::mutex> guard(lock);
         REQUIRE(!pending.empty());
         return Drain();
@@ -199,8 +230,11 @@ SnapshotRef View(std::initializer_list<NodeId> nodes)
 
 struct Fixture {
     SchedulerStub scheduler;
-    SenderStub a;
-    SenderStub b;
+    std::atomic<unsigned> destroyed{0};
+    std::unique_ptr<SenderStub> first{std::make_unique<SenderStub>()};
+    std::unique_ptr<SenderStub> second{std::make_unique<SenderStub>()};
+    SenderStub& a{*first};  // Observe only until Stop succeeds.
+    SenderStub& b{*second};
     Worker worker;
 
     Fixture()
@@ -212,8 +246,12 @@ struct Fixture {
         limits.batchIo = 32;
         limits.subTaskTimeout = 30s;
         limits.pathRetryLimit = 2;
-        BatchSender* pipes[] = {&a, &b};
-        REQUIRE(worker.Start(limits, scheduler, {pipes, 2}).ok());
+        a.destroyed = b.destroyed = &destroyed;
+        std::vector<std::unique_ptr<BatchSender>> pipes;
+        pipes.push_back(std::move(first));
+        pipes.push_back(std::move(second));
+        REQUIRE(worker.Start(limits, scheduler, std::move(pipes)).ok());
+        REQUIRE(!first && !second && destroyed == 0);
         REQUIRE(worker.NotifyViewUpdate(View({10, 11})).ok());
     }
     void Queue(const TaskRef& task)
@@ -230,7 +268,8 @@ struct Fixture {
     void Stop()
     {
         Await([&] { return worker.Stop().ok(); });
-        REQUIRE(worker.Stop().ok());
+        REQUIRE(destroyed == 2);
+        REQUIRE(worker.Stop().ok() && destroyed == 2);
     }
 };
 
@@ -264,6 +303,50 @@ void EnqueueAndNotify()
     Reply(f.a.Sent(0));
     Await([&] { return f.scheduler.notifications == 1; });
     REQUIRE(f.a.submitted == 1 && !f.b.submitted);
+    f.Stop();
+}
+
+void InvalidPipelineTransfer()
+{
+    Worker worker;
+    SchedulerStub scheduler;
+    std::atomic<unsigned> destroyed{0};
+    IoLimits limits{};
+    limits.sendCores = 1;
+    limits.workersPerCore = 2;
+    limits.batchIo = 32;
+    auto first = std::make_unique<SenderStub>();
+    first->destroyed = &destroyed;
+    std::vector<std::unique_ptr<BatchSender>> pipes;
+    pipes.push_back(std::move(first));
+    pipes.push_back(nullptr);
+    auto rc = worker.Start(limits, scheduler, std::move(pipes));
+    REQUIRE(rc.code == StatusCode::INVALID_ARGUMENT && destroyed == 1);
+    REQUIRE(worker.Stop().ok() && destroyed == 1);
+}
+
+void ClosedDuringSelection()
+{
+    Fixture f;
+    auto first = MakeTask(1, 1);
+    auto next = MakeTask(2, 1);
+    f.a.holdSelection = true;
+    f.Queue(first);
+    f.Queue(next);
+    f.scheduler.gate = true;
+    Await([&] { return f.a.paused.load(); });
+    AdvanceDeadline(*first->subTasks.front());
+    Await([&] { return f.scheduler.notifications == 1; });
+    REQUIRE(first->result.entryStatus.front().code == StatusCode::TIMEOUT);
+    f.a.holdSelection = false;
+    Await([&] { return f.a.Sent(0) != nullptr; });
+    REQUIRE(f.a.canceled == 1 && f.a.lookups == 2 && f.a.submitted == 1);
+    {
+        std::lock_guard<std::mutex> guard(f.a.lock);
+        REQUIRE(f.a.inputs.at(0).size() == 1 && f.a.inputs.at(0).front() == 200);
+    }
+    Reply(f.a.Sent(0));
+    Await([&] { return f.scheduler.notifications == 2; });
     f.Stop();
 }
 
@@ -330,6 +413,7 @@ void SharedHead()
     REQUIRE(!f.scheduler.notifications);
     Reply(f.a.Sent(0));
     Reply(f.a.Sent(1));
+    REQUIRE(f.a.owner != f.b.owner);
     Reply(f.b.Sent(0));
     Await([&] { return f.scheduler.notifications == 3; });
     REQUIRE(a->subTasks[1]->retryTime == 0);
@@ -358,12 +442,12 @@ void ConcurrentCompletion()
     }
     f.scheduler.gate = true;
     Await([&] { return f.scheduler.notifications == 2 * taskCount && f.scheduler.retired == taskCount; });
-    f.Stop();
     for (const auto& task : tasks) {
         REQUIRE(task->remaining == 0);
         for (const auto& v : task->result.entryStatus) { REQUIRE(v.ok()); }
     }
     for (auto sender : {&f.a, &f.b}) {
+        std::lock_guard<std::mutex> guard(sender->lock);
         REQUIRE(sender->sent.size() == 51);  // 96 * 17 / 32 on each node
         std::size_t io = 0;
         for (const auto& command : sender->inputs) {
@@ -374,6 +458,7 @@ void ConcurrentCompletion()
         }
         REQUIRE(io == taskCount * 17);
     }
+    f.Stop();
 }
 
 void SubmissionFaults()
@@ -516,6 +601,7 @@ void DeleteAndExpire()
         Await([&] { return f.scheduler.disconnects == 1; });
         Reply(batch, false);  // Late success, DMA not yet confirmed stopped.
         REQUIRE(f.worker.Stop().code == StatusCode::RESOURCE_BUSY);
+        REQUIRE(f.destroyed == 0);
         REQUIRE(!f.scheduler.notifications);
         batch->writersStopped = true;
         Await([&] { return f.scheduler.notifications == 2; });
@@ -530,11 +616,13 @@ void DeleteAndExpire()
 int main()
 {
     EnqueueAndNotify();
+    InvalidPipelineTransfer();
+    ClosedDuringSelection();
     ReverseSlices();
     SharedHead();
     ConcurrentCompletion();
     SubmissionFaults();
     ProbeOnly();
     DeleteAndExpire();
-    std::puts("W01-W07 PASS");
+    std::puts("W01-W09 PASS");
 }

@@ -1,5 +1,6 @@
 #include "instance.h"
 #include "kv21/cpu.h"
+#include "kv21/lab.h"
 #include "kv21/npu.h"
 #include "kv21/names.h"
 #include <algorithm>
@@ -48,13 +49,16 @@ struct Fixture {
     std::vector<RegisteredMemory> mr;
     std::unique_ptr<Instance> instance;
     KvClient* client{};
-    LabProvider* nic{};
+    CpuProvider* cpu{};  // Borrowed only for the CPU recovery fixture.
     explicit Fixture(ReferenceOptions options={},std::size_t nodes=2) : data(256*4096)
     {
-        std::unique_ptr<LabProvider> provider;
+        std::unique_ptr<Provider> provider;
         if (options.limits.backend==Backend::NpuRoce) provider=std::make_unique<NpuProvider>(stats);
-        else provider=std::make_unique<CpuProvider>(stats);
-        nic=provider.get();
+        else {
+            auto model=std::make_unique<CpuProvider>(stats);
+            cpu=model.get();
+            provider=std::move(model);
+        }
         instance=std::make_unique<Instance>(std::move(provider),nullptr,options);
         client=&instance->Client();
         Ok(client->Init(Config(nodes)));
@@ -364,11 +368,12 @@ void Recovery()
     auto original=f.stats->lastCreated.load();
     REQUIRE(original);
     // Both data and admin must fail before there are no Active QPs.
-    Ok(f.nic->InjectEvent({{original,0},1}));
-    Ok(f.nic->InjectEvent({{original,1},1}));
+    REQUIRE(f.cpu);
+    Ok(LabControls::InjectEvent(*f.cpu,{{original,0},1}));
+    Ok(LabControls::InjectEvent(*f.cpu,{{original,1},1}));
     Await([&]{return f.stats->disconnects==1 && f.stats->lastCreated!=original && f.stats->connections==1;});
     REQUIRE(f.stats->eventsConsumed==2 && f.stats->connections==1);
-    REQUIRE(!f.nic->InjectEvent({{original,0},1}).ok());
+    REQUIRE(!LabControls::InjectEvent(*f.cpu,{{original,0},1}).ok());
     std::fill(f.data.begin(),f.data.end(),std::byte{});
     TaskId id;
     IoContext ctx{};

@@ -8,21 +8,18 @@ namespace {
 Status Invalid(const char* reason) { return Status::Error(StatusCode::INVALID_ARGUMENT, reason); }
 }  // namespace
 
-WriteRspLooper::WriteRspLooper(ResponseSlots& table, PathControl& paths, Buffers& buffers)
-    : state_(std::make_unique<State>(table, paths, buffers)) {}
+WriteRspLooper::WriteRspLooper(PathControl& paths, Buffers& buffers)
+    : state_(std::make_unique<State>(paths, buffers)) {}
 
-WriteRspLooper::~WriteRspLooper() { (void)Stop(); }
+WriteRspLooper::~WriteRspLooper() { state_->Join(); }
 
 Status WriteRspLooper::Start(std::size_t count)
 {
     auto& s = *state_;
-    if (!count || !s.threads.empty()) { return Invalid("invalid scanner startup"); }
-    for (std::size_t i = 0; i < s.count; ++i) {
-        if (!s.scanners[i].waitingForWriters.empty()) {
-            return Status::Error(StatusCode::RESOURCE_BUSY, "cannot repartition active scanners");
-        }
-    }
+    const auto groups = s.buffers.Layout().wrGroupCount;
+    if (!count || !groups || !s.threads.empty()) { return Invalid("invalid scanner startup"); }
     try {
+        s.bindings.resize(groups);
         s.scanners = std::make_unique<State::Scanner[]>(count);
         s.count = count;
         s.fault.store(StatusCode::OK);
@@ -32,29 +29,85 @@ Status WriteRspLooper::Start(std::size_t count)
             s.threads.emplace_back(&State::Run, &s, i);
         }
     } catch (const std::exception&) {
-        (void)Stop();
+        s.Join();
         return Status::Error(StatusCode::INTERNAL_ERROR, "scanner startup failed");
     }
     return Status::OK();
 }
 
+void WriteRspLooper::State::Join()
+{
+    stopping.store(true);
+    for (auto& thread : threads) {
+        if (thread.joinable()) { thread.join(); }
+    }
+    threads.clear();
+    scanners.reset();
+    count = 0;
+    decltype(bindings){}.swap(bindings);  // Release the full preallocated table on shutdown.
+}
+
 Status WriteRspLooper::Stop()
 {
     auto& s = *state_;
-    s.stopping.store(true);
-    for (auto& thread : s.threads) {
-        if (thread.joinable()) { thread.join(); }
-    }
-    s.threads.clear();
-    if (s.fault.load() != StatusCode::OK) {
-        return Status::Error(s.fault.load(), "response scanner fault");
-    }
+    // Producers have stopped. Check each partition under the same lock as ScanOnce.
+    // Never discard a debit or a context still waiting for proof of quiescence.
     for (std::size_t i = 0; i < s.count; ++i) {
+        std::lock_guard<std::mutex> guard(s.scanners[i].owner);
         if (!s.scanners[i].waitingForWriters.empty()) {
             return Status::Error(StatusCode::RESOURCE_BUSY, "response retirement incomplete");
         }
+        for (std::size_t id = i; id < s.bindings.size(); id += s.count) {
+            for (const auto& binding : s.bindings[id]) {
+                if (binding) {
+                    return Status::Error(StatusCode::RESOURCE_BUSY, "response still associated");
+                }
+            }
+        }
+    }
+    s.Join();
+    if (s.fault.load() != StatusCode::OK) {
+        return Status::Error(s.fault.load(), "response scanner fault");
     }
     return Status::OK();
+}
+
+Status WriteRspLooper::Associate(SlotKey key, CommandRecord&& record)
+{
+    auto& s = *state_;
+    if (key.wrGroupId >= s.bindings.size() || key.slotId >= kSlotsPerGroup ||
+        !s.buffers.IsReserved(key) || !record.batch || !record.debit.pin || !record.debit.ioNum ||
+        record.batch->completed.load() || record.batch->response) {
+        return Invalid("association needs a reserved slot, a fresh batch and a valid debit");
+    }
+    auto& binding = s.bindings[key.wrGroupId][key.slotId];
+    if (binding) { return Invalid("slot already bound"); }
+    record.batch->response = key;
+    binding.emplace(std::move(record));
+    return Status::OK();
+}
+
+CommandRecord WriteRspLooper::Withdraw(SlotKey key)
+{
+    if (!state_->buffers.IsReserved(key)) { return {}; }
+    return state_->Detach(key);
+}
+
+CommandRecord* WriteRspLooper::State::Lookup(SlotKey key)
+{
+    if (key.wrGroupId >= bindings.size() || key.slotId >= kSlotsPerGroup) { return nullptr; }
+    auto& slot = bindings[key.wrGroupId][key.slotId];
+    return slot ? &*slot : nullptr;
+}
+
+CommandRecord WriteRspLooper::State::Detach(SlotKey key)
+{
+    auto* record = Lookup(key);
+    if (!record) { return {}; }
+    CommandRecord saved = std::move(*record);
+    bindings[key.wrGroupId][key.slotId].reset();
+    saved.batch->response.reset();
+    return saved;
 }
 
 void WriteRspLooper::State::Run(std::size_t scanner)
@@ -81,9 +134,9 @@ Status WriteRspLooper::State::ScanOnce(std::size_t scanner)
     auto& local = scanners[scanner];
     std::lock_guard<std::mutex> guard(local.owner);
     ResponseView view{};
-    if (!slots.NextPublished(scanner, count, local.curWRGroupId, view)) { return Status::OK(); }
+    if (!buffers.NextPublished(scanner, count, local.curWRGroupId, view)) { return Status::OK(); }
     if (!view.image || !view.responseBitmap || !view.slotNum || view.slotNum > kSlotsPerGroup ||
-        view.rspNum > view.slotNum || view.id % count != scanner) {
+        view.rspNum > view.slotNum || view.id >= bindings.size() || view.id % count != scanner) {
         return Invalid("invalid published response group");
     }
     auto& waiting = local.waitingForWriters[view.id];
@@ -96,8 +149,8 @@ Status WriteRspLooper::State::ScanOnce(std::size_t scanner)
         const auto& response = view.image->slots[i];
         if (!codec::Ready(response)) { continue; }
         SlotKey key{view.id, static_cast<SlotId>(i)};
-        auto batch = slots.Lookup(key).batch;
-        auto rc = Settle(key, response);
+        BatchRef batch;
+        auto rc = Settle(key, response, batch);
         if (!rc.ok()) {
             if (firstError.ok()) { firstError = std::move(rc); }
             continue;
@@ -151,26 +204,28 @@ Status WriteRspLooper::State::Decode(const WriteRsp& rsp, const CommandRecord& r
     return Status::OK();
 }
 
-Status WriteRspLooper::State::Settle(SlotKey key, const WriteRsp& rsp)
+Status WriteRspLooper::State::Settle(SlotKey key, const WriteRsp& rsp, BatchRef& completed)
 {
-    const auto& record = slots.Lookup(key);
-    const auto& debit = record.debit;
-    const auto& batch = record.batch;
+    const auto* record = Lookup(key);
+    if (!record) { return Invalid("published slot has no association"); }
+    const auto& debit = record->debit;
+    const auto& batch = record->batch;
     if (!batch || !debit.pin || batch->completed.load() ||
         codec::Get<SlotId>(rsp.meta) != key.slotId ||
         codec::Get<ConnectionId>(rsp.meta + 3) != debit.path.connId ||
         codec::Get<QpId>(rsp.meta + 5) != debit.path.qpId ||
         codec::Get<std::uint8_t>(rsp.meta + 6) != debit.ioNum ||
-        batch->results.size() != (record.probe ? 0 : debit.ioNum)) {
+        batch->results.size() != (record->probe ? 0 : debit.ioNum)) {
         return Invalid("slot metadata does not match original reservation");
     }
-    auto status = Decode(rsp, record, {batch->results.data(), batch->results.size()});
+    auto status = Decode(rsp, *record, {batch->results.data(), batch->results.size()});
     if (!status.ok()) { return status; }
-    batch->completed.store(true, std::memory_order_release);
-    auto settled = slots.Detach(key);
+    auto settled = Detach(key);
+    completed = std::move(settled.batch);
+    completed->completed.store(true, std::memory_order_release);
     paths.ReleaseQPInflight(std::move(settled.debit));
     buffers.ReleaseInflightWQE();
-    slots.MarkProcessed(key);
+    buffers.MarkProcessed(key);
     return Status::OK();
 }
 

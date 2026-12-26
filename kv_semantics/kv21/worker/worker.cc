@@ -20,22 +20,21 @@ Worker::~Worker()
 }
 
 Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
-                     Range<BatchSender* const> pipelines)
+                     std::vector<std::unique_ptr<BatchSender>> pipelines)
 {
     auto& st = *state_;
     std::lock_guard<std::mutex> life(st.lifecycle);
     if (st.completion.joinable()) {
         return Status::Error(StatusCode::RESOURCE_BUSY, "worker already active");
     }
-    if (!limits.sendCores || !limits.workersPerCore || !pipelines.data ||
+    if (!limits.sendCores || !limits.workersPerCore || pipelines.empty() ||
         limits.sendCores > std::numeric_limits<std::size_t>::max() / limits.workersPerCore ||
-        limits.sendCores * limits.workersPerCore != pipelines.size ||
+        limits.sendCores * limits.workersPerCore != pipelines.size() ||
         !limits.batchIo || limits.subTaskTimeout.count() < 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "invalid worker limits");
     }
-    for (std::size_t i = 0; i < pipelines.size; ++i) {
-        if (!pipelines.data[i] ||
-            std::find(pipelines.data, pipelines.data + i, pipelines.data[i]) != pipelines.data + i) {
+    for (const auto& pipeline : pipelines) {
+        if (!pipeline) {
             return Status::Error(StatusCode::INVALID_ARGUMENT, "one pipeline per worker required");
         }
     }
@@ -43,11 +42,11 @@ Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
     st.scheduler = &scheduler;
     st.limits = limits;
     try {
-        st.workers.resize(pipelines.size);
-        for (std::size_t i = 0; i < pipelines.size; ++i) {
+        st.workers.resize(pipelines.size());
+        for (std::size_t i = 0; i < pipelines.size(); ++i) {
             auto& c = st.workers[i];
             c.workerId = i;
-            c.pipeline = pipelines.data[i];
+            c.pipeline = std::move(pipelines[i]);
             c.random.seed(static_cast<unsigned>(Clock::now().time_since_epoch().count() ^ i));
         }
         // Hold the ingress lock until all consumers exist.
@@ -55,7 +54,7 @@ Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
         st.stopping = false;
         try {
             st.completion = std::thread(&State::CompletionLooper, &st);
-            for (std::size_t i = 0; i < pipelines.size; ++i) {
+            for (std::size_t i = 0; i < pipelines.size(); ++i) {
                 st.threads.emplace_back(&State::WorkerLooper, &st, i);
             }
         } catch (...) {
@@ -89,9 +88,14 @@ Status Worker::Stop()
         return Status::Error(StatusCode::RESOURCE_BUSY, "waiting for command settlement or stopped writers");
     }
     st.completion.join();
-    std::lock_guard<std::mutex> lock(st.tableLock);
-    st.workers.clear();
-    st.nodes.clear();
+    // Drop pipeline references outside the queue lock, while CM/BM and the
+    // completion table are still alive.
+    decltype(st.workers) retired;
+    {
+        std::lock_guard<std::mutex> lock(st.tableLock);
+        retired.swap(st.workers);
+        st.nodes.clear();
+    }
     return Status::OK();
 }
 
@@ -258,7 +262,6 @@ bool Worker::State::PrepareSlices(NodeQueue& q, const ItemRef& head, const Batch
     if (q.deleting || Front(q) != head) { return false; }
     auto& task = *head->source.owner;
     draft.context = std::make_shared<SubBatchContext>();
-    draft.context->originalPath = limit.path;
     draft.batch.request = {q.node, head->Sub().keepAlive ? Command::KeepAlive : task.request.command,
                            head->Sub().keepAlive};
     if (draft.batch.request.probe) {
@@ -279,7 +282,12 @@ bool Worker::State::PrepareSlices(NodeQueue& q, const ItemRef& head, const Batch
         auto& owner = *item->source.owner;
         auto& sub = item->Sub();
         std::lock_guard<std::mutex> guard(sub.progressLock);
-        if (sub.registrationClosed) { continue; }
+        if (sub.registrationClosed) {
+            // Completion may close the head between Front() and this lock.
+            // A later task can extend a batch, never start one in its place.
+            if (item == head) { return false; }
+            continue;
+        }
         if (sub.keepAlive || owner.request.command != task.request.command ||
             owner.request.options.queryMode != task.request.options.queryMode ||
             Clock::now() >= sub.deadline) {
@@ -358,7 +366,7 @@ void Worker::State::ApplySubmission(Cursor& c, Draft& draft, const SubmitResult&
         c.grouped.erase(draft.context.get());
         if (result.state == SubmitState::NoPath) { NoPath(c, draft.sources.front()); }
     }
-    // An implicit flush may include earlier commands as well, even on NoWqe.
+    ApplyFlush(c, result.priorFlush);
     ApplyFlush(c, result.flush);
 }
 
@@ -421,15 +429,19 @@ bool Worker::State::Visit(Cursor& c, NodeQueue& q)
         NoPath(c, head);
         return false;
     }
-    if (limit.availability != Availability::Ready || !limit.limit || !limit.path) {
+    if (limit.availability != Availability::Ready || !limit.limit) {
         head->rechecking = false;
         return false;
     }
     Draft draft;
     try {
-        if (!PrepareSlices(q, head, limit, draft)) { return false; }
+        if (!PrepareSlices(q, head, limit, draft)) {
+            c.pipeline->CancelSelection();
+            return false;
+        }
         c.grouped.emplace(draft.context.get(), draft.sources);
     } catch (const std::bad_alloc&) {
+        c.pipeline->CancelSelection();
         // No pipeline ownership yet. Undo every pre-registration, including
         // those of later Tasks, and leave their cursors unchanged.
         for (const auto& item : draft.sources) {
@@ -444,7 +456,7 @@ bool Worker::State::Visit(Cursor& c, NodeQueue& q)
         }
         return false;
     }
-    auto result = c.pipeline->SubmitBatch(limit, draft.batch, draft.context);
+    auto result = c.pipeline->SubmitBatch(draft.batch, draft.context);
     if (result.state != SubmitState::NoPath) { head->rechecking = false; }
     ApplySubmission(c, draft, result);
     return result.state == SubmitState::Grouped || result.state == SubmitState::SkipProbe;
@@ -535,7 +547,7 @@ void Worker::State::Backfill(SubTaskRef source, const BatchSlice& slice)
     }
 }
 
-void Worker::State::Expire(Item& item, std::vector<PathId>& notify)
+void Worker::State::Expire(Item& item, std::vector<BatchRef>& notify)
 {
     auto& sub = item.Sub();
     // A draft in SubmitBatch has not yet established whether an IO was sent.
@@ -551,11 +563,10 @@ void Worker::State::Expire(Item& item, std::vector<PathId>& notify)
     }
     if (!incomplete) { return; }
     auto report = [&](const BatchRef& batch) {
-        if (!batch->originalPath) { return; }
-        const auto id = batch->originalPath->id;
-        if (std::find(item.reported.begin(), item.reported.end(), id.connId) == item.reported.end()) {
-            item.reported.push_back(id.connId);
-            notify.push_back(id);
+        if (std::none_of(item.reported.begin(), item.reported.end(),
+                         [&](const BatchRef& prior) { return batch->SameTimeoutTarget(*prior); })) {
+            item.reported.push_back(batch);
+            notify.push_back(batch);
         }
     };
     for (const auto& pending : sub.batchSlices) {
@@ -583,7 +594,7 @@ void Worker::State::Expire(Item& item, std::vector<PathId>& notify)
 bool Worker::State::Collect(Item& item)
 {
     auto& sub = item.Sub();
-    std::vector<PathId> notify;
+    std::vector<BatchRef> notify;
     bool done = false;
     {
         std::lock_guard<std::mutex> lock(sub.progressLock);
@@ -622,7 +633,7 @@ bool Worker::State::Collect(Item& item)
         if (done) { sub.completionNotified = true; }
     }
     // No callback under queue, registry or progress locks.
-    for (auto id : notify) { scheduler->DisconnectTimedOut(id); }
+    for (const auto& batch : notify) { scheduler->DisconnectTimedOut(batch); }
     if (done && !sub.keepAlive) { scheduler->CompleteSubTask(item.source); }
     return done;
 }

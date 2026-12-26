@@ -17,7 +17,7 @@ struct Stub : InstanceServices, SnapshotSource, TransportIngress {
     bool partial{};
     std::atomic<int> dispatches{};
     Status Start(const KvClientConfig&,SchedulerEvents& sink) override {events=&sink;return Status::OK();}
-    Status DisconnectTimedOut(PathId) override {return {StatusCode::UNSUPPORTED,{}};}
+    Status DisconnectTimedOut(const BatchRef&) override {return {StatusCode::UNSUPPORTED,{}};}
     Status Stop() override {events=nullptr;return Status::OK();}
     Status GetSnapshot(std::uint64_t epoch,SnapshotRef& out) const override
     {

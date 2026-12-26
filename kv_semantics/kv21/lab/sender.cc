@@ -6,6 +6,15 @@
 namespace kv::v21 {
 using Code = StatusCode;
 
+namespace {
+constexpr std::size_t SenderFor(WorkerId worker, std::size_t workersPerCore)
+{
+    return worker / workersPerCore;
+}
+static_assert(SenderFor(0, 2) == 0 && SenderFor(1, 2) == 0 &&
+              SenderFor(2, 2) == 1 && SenderFor(3, 2) == 1);
+}  // namespace
+
 // Sender holds the fake device mutex across identity checks and host data movement.
 // This is a correctness model, not a performance implementation.
 StatusCode LabProvider::State::Execute(const codec::Request& req, std::size_t sender,
@@ -75,7 +84,7 @@ Status LabProvider::AsyncSend(const SealedGroup& group, const MemAddr& mirror, c
     s.writing[group.wrGroupId] = 1;
     ++s.controls->writers;
     const auto number = ++s.controls->groups;
-    auto& q = s.queues[group.worker%s.queues.size()];
+    auto& q = s.queues[SenderFor(group.worker, s.limits.workersPerCore)];
     if (!s.stop && q.size < q.slots.size()) {
         const bool rejected = mirror.hostAddr != s.layout.mirrorAddr.hostAddr ||
                               share.hostAddr != s.layout.shareAddr.hostAddr ||
@@ -133,11 +142,11 @@ void LabProvider::Sender(std::size_t id)
         }
         const auto ms = s.controls->delayMs.load();
         if (ms) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-        Consume(group);
+        Consume(group, id);
     }
 }
 
-void LabProvider::Consume(const SealedGroup& group)
+void LabProvider::Consume(const SealedGroup& group, std::size_t sender)
 {
     auto& s = *state_;
     auto& stats = *s.controls;
@@ -164,7 +173,7 @@ void LabProvider::Consume(const SealedGroup& group)
             touched.emplace(req.path.connId,req.path.qpId);
             if (stats.busyAt == sequence) { reply.code = Code::CQE_RESOURCE_BUSY; continue; }
             std::lock_guard<std::mutex> lock(s.mutex);
-            reply.code = s.Execute(req,group.worker%s.queues.size(),reply.items);
+            reply.code = s.Execute(req, sender, reply.items);
         } catch (...) {
             reply.items.clear();
             reply.code = Code::INTERNAL_ERROR;

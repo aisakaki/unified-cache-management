@@ -24,6 +24,10 @@ auto Pin()
 
 struct Paths final : PathControl {
     int inflight = 0;
+    unsigned selections{};
+    unsigned consumes{};
+    QpId nextQp{3};
+    QpId consumed{};
     int admin = 0;
     int probes = 0;
     Availability selection = Availability::Ready;
@@ -31,13 +35,14 @@ struct Paths final : PathControl {
     Availability SelectConnection(const PathRequest& r, ConnectionChoice& choice) override
     {
         CHECK(!r.probe);
+        ++selections;
         choice = {Pin(), 41, r.command, r.command == Command::Exist};
         return selection;
     }
     Availability SelectQP(const ConnectionChoice& c, std::size_t limit, SelectedPath& path) override
     {
         CHECK(!c.useAdmin && limit == 16);
-        path = {c, {41, 3}, 12, 4096, 8, 4, 2};
+        path = {c, {41, nextQp}, 12, 4096, 8, 4, 2};
         return selection;
     }
     Availability SelectAdminQP(const ConnectionChoice& c, SelectedPath& path) override
@@ -56,6 +61,8 @@ struct Paths final : PathControl {
     Availability ConsumeQPInflight(const PathRequest&, const SelectedPath& path, std::size_t n,
                                     TimePoint, QpDebit& out) override
     {
+        ++consumes;
+        consumed = path.id.qpId;
         if (debit == Availability::Ready) {
             inflight += static_cast<int>(n);
             out.ioNum = n;
@@ -108,25 +115,32 @@ struct Device final : Provider {
                              std::vector<RegistrationOutcome>&) override { std::abort(); }
 };
 
-struct Storage final : Buffers, ResponseSlots {
-    bool failEncode{}, failBind{}, failSeal{}, failGroup{};
+struct Storage final : Buffers {
+    bool failEncode{}, failSeal{}, failGroup{};
     int remaining = 2048;
     bool open{};
+    bool simulatePeer{};
+    WRGroupId nextWr{};
     BufferLayout layout{};
-    std::vector<std::optional<CommandRecord>> pending{kSlotsPerGroup};
+    bool IsReserved(SlotKey) const override { return open; }
     const BufferLayout& Layout() const override { return layout; }
     Status AllocateSGEGroup(WorkerId w, OpenGroup& out) override
     {
         CHECK(!open);
         if (failGroup) { return {StatusCode::RESOURCE_BUSY, {}}; }
         open = true;
-        out = {w, 2, 3, -1};
+        out = {w, 2, nextWr, -1};
+        nextWr ^= 1;
         return Status::OK();
     }
     Allocation AllocateSGEBuffer(OpenGroup& g, Range<Reservation> out) override
     {
         CHECK(open && out.size == 1);
-        if (!remaining) { return {{StatusCode::RESOURCE_BUSY, {}}, 0, true}; }
+        if (simulatePeer && g.curAllocSlot >= 0) {
+            simulatePeer = false;
+            return {{StatusCode::IN_PROGRESS, {}}, 0, true};
+        }
+        CHECK(remaining > 0);
         out.data[0] = {g.id, {g.wrGroupId, static_cast<SlotId>(++g.curAllocSlot)}, nullptr,
                        nullptr, 0};
         return {Status::OK(), 1, --remaining == 0};
@@ -162,35 +176,40 @@ struct Storage final : Buffers, ResponseSlots {
     void ReleaseInflightWQE() noexcept override { ++remaining; }
     Status CheckWritersStopped(WRGroupId) const override { std::abort(); }
     Status ReleaseWRGroup(WRGroupId) override { std::abort(); }
-    Status Associate(SlotKey k, CommandRecord&& r) override
-    {
-        if (failBind) { return {StatusCode::INVALID_ARGUMENT, {}}; }
-        CHECK(!pending[k.slotId]);
-        pending[k.slotId].emplace(std::move(r));
-        return Status::OK();
-    }
-    CommandRecord Withdraw(SlotKey k) override { return Detach(k); }
     bool NextPublished(std::size_t, std::size_t, std::int64_t&, ResponseView&) override
     {
         std::abort();
     }
-    const CommandRecord& Lookup(SlotKey key) const override { return pending[key.slotId].value(); }
-    CommandRecord Detach(SlotKey key) override
+    void MarkProcessed(SlotKey) override { std::abort(); }
+
+};
+
+struct Bindings final : ResponseSlots {
+    bool failBind{};
+    std::vector<std::optional<CommandRecord>> pending{2 * kSlotsPerGroup};
+    int withdrawals{};
+    Status Associate(SlotKey k, CommandRecord&& r) override
     {
-        auto& binding = pending[key.slotId];
+        if (failBind) { return {StatusCode::INVALID_ARGUMENT, {}}; }
+        CHECK(!pending[k.wrGroupId * kSlotsPerGroup + k.slotId]);
+        pending[k.wrGroupId * kSlotsPerGroup + k.slotId].emplace(std::move(r));
+        return Status::OK();
+    }
+    CommandRecord Withdraw(SlotKey k) override { ++withdrawals; return Detach(k); }
+    CommandRecord Detach(SlotKey key)
+    {
+        auto& binding = pending[key.wrGroupId * kSlotsPerGroup + key.slotId];
         auto r = std::move(binding.value());
         binding.reset();
         return r;
     }
-    void MarkProcessed(SlotKey) override { std::abort(); }
-
-    void SimulateCompletion(Paths& cm)
+    void SimulateCompletion(Paths& cm, Storage& bm)
     {
         for (auto& record : pending) {
             if (record) {
                 cm.ReleaseQPInflight(std::move(record->debit));
                 record.reset();
-                ReleaseInflightWQE();
+                bm.ReleaseInflightWQE();
             }
         }
     }
@@ -201,11 +220,40 @@ void Exercise()
     Paths cm;
     Device dev;
     Storage bm;
+    Bindings bindings;
     IoLimits limits{};
     limits.batchIo = 16;
-    SendPipeline p(0, limits, cm, bm, bm, dev);
+    SendPipeline p(0, limits, cm, bm, bindings, dev);
     const PathRequest load{10, Command::Load, {}};
     const PathRequest probe{10, Command::KeepAlive, Probe{10, {41, 3}}};
+    ResolvedIo one{};
+    auto ctx = std::make_shared<SubBatchContext>();
+    ctx->results.resize(1);
+    const SubBatch draft{load, 7, {}, {&one, 1}, 1};
+    auto pin = Pin();
+    const auto idle = pin.use_count();
+    CHECK(p.SubmitBatch(draft, ctx).state == SubmitState::RolledBack);
+    CHECK(p.GetBatchLimit(load).limit && pin.use_count() == idle + 1);
+    p.CancelSelection();
+    CHECK(pin.use_count() == idle && p.SubmitBatch(draft, ctx).state == SubmitState::RolledBack);
+    CHECK(p.GetBatchLimit(load).limit);
+    cm.nextQp = 6;  // A second selection would incorrectly switch paths.
+    cm.debit = Availability::NoCredit;
+    CHECK(p.SubmitBatch(draft, ctx).state == SubmitState::NoCredit);
+    CHECK(cm.selections == 2 && cm.consumes == 1 && cm.consumed == 3);
+    CHECK(pin.use_count() == idle && p.SubmitBatch(draft, ctx).state == SubmitState::RolledBack);
+    cm.debit = Availability::Ready;
+    CHECK(p.GetBatchLimit(load).limit);
+    auto wrongNode = draft;
+    wrongNode.request.node = 11;
+    CHECK(p.SubmitBatch(wrongNode, ctx).state == SubmitState::RolledBack);
+    CHECK(pin.use_count() == idle && cm.consumes == 1);
+    CHECK(p.GetBatchLimit(load).limit);
+    cm.selection = Availability::NoPath;
+    CHECK(p.GetBatchLimit(load).availability == Availability::NoPath);
+    CHECK(p.SubmitBatch(draft, ctx).state == SubmitState::RolledBack && pin.use_count() == idle);
+    cm.selection = Availability::Ready;
+    cm.nextQp = 3;
     auto limit = p.GetBatchLimit(load);
     CHECK(limit.limit == 7 && !cm.inflight);
     CHECK(p.GetBatchLimit({10, Command::Exist, {}}).limit == 4 && cm.admin == 1);
@@ -215,15 +263,16 @@ void Exercise()
     cm.selection = Availability::NoCredit;
     CHECK(p.GetBatchLimit(load).availability == Availability::NoCredit);
     cm.selection = Availability::Ready;
-    auto probeLimit = p.GetBatchLimit(probe);
+    CHECK(p.GetBatchLimit(probe).limit == 1);
     cm.debit = Availability::StaleProbe;
-    CHECK(p.SubmitBatch(probeLimit, {probe, 0, {}, {}, 1},
+    CHECK(p.SubmitBatch({probe, 0, {}, {}, 1},
                         std::make_shared<SubBatchContext>()).state == SubmitState::SkipProbe);
     auto submit = [&] {
         ResolvedIo io[2]{};
         auto ctx = std::make_shared<SubBatchContext>();
         ctx->results.resize(2);
-        return p.SubmitBatch(limit, {load, 7, {}, {io, 2}, 2}, ctx);
+        CHECK(p.GetBatchLimit(load).limit == 7);
+        return p.SubmitBatch({load, 7, {}, {io, 2}, 2}, ctx);
     };
     cm.debit = Availability::NoCredit;
     CHECK(submit().state == SubmitState::NoCredit);
@@ -231,7 +280,7 @@ void Exercise()
     dev.lostConnection = true;
     CHECK(submit().state == SubmitState::NoPath && !cm.inflight && !bm.open);
     dev.lostConnection = false;
-    for (auto* fault : {&dev.failMr, &bm.failGroup, &bm.failEncode, &bm.failBind}) {
+    for (auto* fault : {&dev.failMr, &bm.failGroup, &bm.failEncode, &bindings.failBind}) {
         *fault = true;
         CHECK(submit().state == SubmitState::RolledBack);
         CHECK(cm.inflight == 0 && bm.remaining == 2048 && !bm.open && !dev.calls);
@@ -242,6 +291,7 @@ void Exercise()
     CHECK(cm.inflight == 4 && bm.remaining == 2046);
     bm.failSeal = true;
     auto failed = p.Flush(FlushReason::NoPackableIoAfterRound);
+    CHECK(bindings.withdrawals == 2);
     CHECK(failed.state == FlushState::Reverted && failed.affected.size() == 2);
     CHECK(cm.inflight == 0 && bm.remaining == 2048 && !bm.open && !dev.calls);
     bm.failSeal = false;
@@ -255,7 +305,7 @@ void Exercise()
         } else { CHECK(!dev.calls); }
     }
     CHECK(dev.calls == 1 && dev.lastSlots == 1024 && cm.inflight == 2048);
-    bm.SimulateCompletion(cm);
+    bindings.SimulateCompletion(cm, bm);
     CHECK(bm.remaining == 2048 && !cm.inflight);
 
     dev.failSend = true;
@@ -263,20 +313,35 @@ void Exercise()
     auto last = submit();
     CHECK(last.state == SubmitState::Grouped && last.flush.state == FlushState::HandedOff);
     CHECK(!last.flush.status.ok() && dev.calls == 2 && !bm.remaining && cm.inflight == 2);
-    CHECK(submit().state == SubmitState::NoWqe && !bm.open);
+    CHECK(!bm.open);
     CHECK(p.Flush(FlushReason::NoPackableIoAfterRound).state == FlushState::Empty);
     CHECK(dev.calls == 2 && cm.inflight == 2);
-    bm.SimulateCompletion(cm);
+    bindings.SimulateCompletion(cm, bm);
     CHECK(bm.remaining == 1 && cm.inflight == 0);
     dev.failSend = false;
     bm.remaining = 2;
-    CHECK(p.SubmitBatch(probeLimit, {probe, 0, {}, {}, 1},
+    CHECK(p.GetBatchLimit(probe).limit == 1);
+    CHECK(p.SubmitBatch({probe, 0, {}, {}, 1},
                         std::make_shared<SubBatchContext>()).state == SubmitState::Grouped);
     const auto flushed = p.Flush(FlushReason::NoPackableIoAfterRound);
     CHECK(flushed.state == FlushState::HandedOff && flushed.probes.size() == 1);
     CHECK(dev.calls == 3 && dev.lastSlots == 1 && cm.inflight == 1);
-    bm.SimulateCompletion(cm);
+    bindings.SimulateCompletion(cm, bm);
     CHECK(bm.remaining == 2 && cm.inflight == 0);
+    // Another worker consumed the last credit between admissions. Publish the
+    // old group, then admit this batch once when a credit becomes available.
+    CHECK(submit().state == SubmitState::Grouped);
+    bm.simulatePeer = true;
+    const auto before = cm.consumes;
+    auto both = submit();
+    CHECK(both.state == SubmitState::Grouped && cm.consumes == before + 1);
+    CHECK(both.priorFlush.state == FlushState::HandedOff && both.priorFlush.affected.size() == 1);
+    CHECK(both.flush.state == FlushState::HandedOff && both.flush.affected.size() == 1);
+    CHECK(both.priorFlush.affected.front() != both.flush.affected.front());
+    CHECK(dev.calls == 5 && cm.inflight == 4 && bm.remaining == 0);
+    bindings.SimulateCompletion(cm, bm);
+    CHECK(bm.remaining == 2 && cm.inflight == 0);
+    CHECK(bindings.withdrawals == 2 && pin.use_count() == idle);
 }
 }  // namespace
 

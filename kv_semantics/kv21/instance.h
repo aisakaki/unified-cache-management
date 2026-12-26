@@ -22,7 +22,8 @@ struct ReferenceOptions {
     std::vector<std::string> namespaces{"default"};
 };
 // Optional composition root. No change to CreateKvClient or the production vtable.
-// Dependencies are constructed before borrowers. Stop and join before reverse destruction.
+// CM borrows transport for probes. Stop the Worker-owned pipelines before
+// stopping completion and CM, while the buffer provider is still alive.
 class Instance final : private InstanceServices {
 public:
     Instance(std::unique_ptr<Provider>, std::unique_ptr<LocalViewExchange>, ReferenceOptions = {});
@@ -35,7 +36,7 @@ public:
 private:
     Status Start(const KvClientConfig&, SchedulerEvents&) override;
     Status Stop() override;
-    Status DisconnectTimedOut(PathId) override;
+    Status DisconnectTimedOut(const BatchRef&) override;
     ReferenceOptions options_;
     unsigned stage_{};
     std::mutex publication_;
@@ -45,7 +46,6 @@ private:
     BufferManager buffers_;
     Worker transport_;
     ConnectionManager connections_;
-    std::vector<std::unique_ptr<SendPipeline>> pipelines_;
     WriteRspLooper responses_;
     ViewManager views_;
     Scheduler scheduler_;

@@ -46,7 +46,7 @@ BatchLimit SendPipeline::GetBatchLimit(const PathRequest& request)
 {
     auto& s = *state_;
     BatchLimit out{};
-    out.request = request;
+    s.selection.reset();
     SelectedPath selected{};
     if (request.probe) {
         if (request.command != Command::KeepAlive || request.node != request.probe->node) {
@@ -72,20 +72,21 @@ BatchLimit SendPipeline::GetBatchLimit(const PathRequest& request)
         out.availability = request.probe ? Availability::StaleProbe : Availability::NoCredit;
         return out;
     }
-    auto rc = s.buffers.PayloadLimit(request.command, selected.mtuBytes, out.mtuLimit);
+    std::size_t mtuLimit{};
+    auto rc = s.buffers.PayloadLimit(request.command, selected.mtuBytes, mtuLimit);
     if (!rc.ok()) {
         out.availability = Availability::Unknown;
         out.error = std::move(rc);
         return out;
     }
     out.limit = request.probe ? 1 : std::min({s.limits.batchIo, selected.diskLimit,
-                                               selected.availableIo, out.mtuLimit});
+                                               selected.availableIo, mtuLimit});
     if (!out.limit) {
         out.availability = Availability::Unknown;
         out.error = Invalid("zero negotiated limit");
         return out;
     }
-    out.path = std::move(selected);
+    s.selection.emplace(State::Selection{request, std::move(selected), out.limit});
     return out;
 }
 
@@ -136,17 +137,21 @@ FlushReport SendPipeline::State::RevertUnpublishedGroup()
     return std::exchange(report, FlushReport{});
 }
 
-SubmitResult SendPipeline::SubmitBatch(const BatchLimit& limit, const SubBatch& batch,
-                                       const BatchRef& context)
+void SendPipeline::CancelSelection() noexcept
+{
+    state_->selection.reset();
+}
+
+SubmitResult SendPipeline::SubmitBatch(const SubBatch& batch, const BatchRef& context)
 {
     auto& s = *state_;
-    if (limit.error) { return {SubmitState::RolledBack, *limit.error, {}}; }
-    if (limit.availability != Availability::Ready) { return Unavailable(limit.availability); }
-    if (!limit.path || !SameRequest(limit.request, batch.request) ||
-        !batch.realIoNum || batch.realIoNum > limit.limit) {
+    // A failed submit cannot leave a stale connection pin for a subsequent batch.
+    auto selection = std::exchange(s.selection, std::nullopt);
+    if (!selection || !SameRequest(selection->request, batch.request) ||
+        !batch.realIoNum || batch.realIoNum > selection->limit) {
         return {SubmitState::RolledBack, Invalid("selection does not cover this command"), {}};
     }
-    const auto& path = *limit.path;
+    const auto& path = selection->path;
     try {
         auto ready = s.PrepareCommand(path, batch, context);
         // The selected connection can disappear before the MR lookup. Leave IO
@@ -163,32 +168,45 @@ SubmitResult SendPipeline::SubmitBatch(const BatchLimit& limit, const SubBatch& 
     auto available = s.paths.ConsumeQPInflight(batch.request, path, batch.realIoNum,
                                                std::chrono::steady_clock::now(), debit);
     if (available != Availability::Ready) { return Unavailable(available); }
-    if (!s.curSGEGroup) {
-        OpenGroup opened{};
-        auto rc = s.buffers.AllocateSGEGroup(s.worker, opened);
-        if (!rc.ok()) {
-            s.paths.ReleaseQPInflight(std::move(debit));
-            return {SubmitState::RolledBack, std::move(rc), {}};
-        }
-        s.curSGEGroup = opened;
-    }
+    SubmitResult out{};
     Reservation slot{};
-    auto allocation = s.buffers.AllocateSGEBuffer(*s.curSGEGroup, {&slot, 1});
-    if (allocation.allocated != 1 || !allocation.status.ok()) {
-        if (allocation.allocated == 1) {
-            s.UndoLast(slot, std::move(debit));
-        } else {
-            if (s.pending.empty()) {
-                s.buffers.Rollback(*s.curSGEGroup, {});
-                s.curSGEGroup.reset();
+    Allocation allocation{};
+    auto reject = [&](Status failure) {
+        if (s.curSGEGroup && s.pending.empty()) {
+            s.buffers.Rollback(*s.curSGEGroup, {});
+            s.curSGEGroup.reset();
+        }
+        s.paths.ReleaseQPInflight(std::move(debit));
+        out.state = SubmitState::RolledBack;
+        out.status = std::move(failure);
+        return std::move(out);
+    };
+    try {
+        for (;;) {
+            if (!s.curSGEGroup) {
+                OpenGroup opened{};
+                auto rc = s.buffers.AllocateSGEGroup(s.worker, opened);
+                if (!rc.ok()) { return reject(std::move(rc)); }
+                s.curSGEGroup = opened;
             }
-            s.paths.ReleaseQPInflight(std::move(debit));
+            allocation = s.buffers.AllocateSGEBuffer(*s.curSGEGroup, {&slot, 1});
+            if (allocation.allocated == 1 && allocation.status.ok()) { break; }
+            if (allocation.exhaustedWqe && !allocation.allocated && !s.pending.empty() &&
+                allocation.status.code == StatusCode::IN_PROGRESS) {
+                out.priorFlush = Flush(FlushReason::InstanceWqeExhausted);
+                // Flush moved the old report. Reserve before acquiring the next slot.
+                ReserveNext(s.report.affected);
+                if (batch.request.probe) { ReserveNext(s.report.probes); }
+                continue;
+            }
+            if (allocation.allocated == 1) {
+                s.buffers.Rollback(*s.curSGEGroup, {&slot, 1});
+                if (s.pending.empty()) { s.curSGEGroup.reset(); }
+            }
+            return reject(std::move(allocation.status));
         }
-        if (allocation.exhaustedWqe) {
-            return {SubmitState::NoWqe, std::move(allocation.status),
-                    Flush(FlushReason::InstanceWqeExhausted)};
-        }
-        return {SubmitState::RolledBack, std::move(allocation.status), {}};
+    } catch (const std::bad_alloc&) {
+        return reject({StatusCode::RESOURCE_BUSY, {}});
     }
 
     CommandRecord record{std::move(debit), batch.request.command, context, batch.request.probe};
@@ -202,13 +220,17 @@ SubmitResult SendPipeline::SubmitBatch(const BatchLimit& limit, const SubBatch& 
     }
     if (!rc.ok()) {
         s.UndoLast(slot, std::move(record.debit));
-        return {SubmitState::RolledBack, std::move(rc), {}};
+        out.state = SubmitState::RolledBack;
+        out.status = std::move(rc);
+        return out;
     }
     // No allocation between successful association and recording its rollback data.
+    context->timeoutPath = path.id;
     s.pending.push_back(slot);
     s.report.affected.push_back(context);
     if (batch.request.probe) { s.report.probes.push_back(*batch.request.probe); }
-    SubmitResult out{SubmitState::Grouped, Status::OK(), {}};
+    out.state = SubmitState::Grouped;
+    out.status = Status::OK();
     if (s.pending.size() == kSlotsPerGroup) {
         out.flush = Flush(FlushReason::GroupFull);
     } else if (allocation.exhaustedWqe) {
@@ -220,13 +242,22 @@ SubmitResult SendPipeline::SubmitBatch(const BatchLimit& limit, const SubBatch& 
 FlushReport SendPipeline::Flush(FlushReason reason)
 {
     auto& s = *state_;
+    CancelSelection();
     if (s.pending.empty()) { return {FlushState::Empty, Status::OK(), {}, {}}; }
     if (reason == FlushReason::GroupFull && s.pending.size() != kSlotsPerGroup) {
         return {FlushState::Unknown, Invalid("group is not full"), {}, {}};
     }
     SealedGroup sealed{};
     const auto& layout = s.buffers.Layout();
-    auto rc = s.buffers.SealSGEGroup(*s.curSGEGroup, sealed);
+    // Only associated slots enter pending. BM does not own the binding table.
+    Status rc;
+    try {
+        rc = s.pending.size() == static_cast<std::size_t>(s.curSGEGroup->curAllocSlot + 1)
+            ? s.buffers.SealSGEGroup(*s.curSGEGroup, sealed)
+            : Invalid("unassociated slot at seal");
+    } catch (const std::bad_alloc&) {
+        rc = {StatusCode::RESOURCE_BUSY, {}};
+    }
     if (!rc.ok()) {
         auto reverted = s.RevertUnpublishedGroup();
         reverted.status = std::move(rc);

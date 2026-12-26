@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <new>
+#include <type_traits>
+#include <thread>
+#include <atomic>
 
 namespace {
 using namespace kv;
@@ -15,12 +18,7 @@ using namespace kv::v21;
     std::abort(); \
 } } while (false)
 
-// Keep the opaque CM pin alive without linking the real connection implementation.
-auto Pin()
-{
-    static const auto owner = std::make_shared<int>(42);
-    return std::shared_ptr<const PathLifetime>(owner, reinterpret_cast<const PathLifetime*>(owner.get()));
-}
+static_assert(!std::is_base_of_v<ResponseSlots, BufferManager>);
 
 struct Memory final : Provider {
     int held = 0;
@@ -89,18 +87,21 @@ void Exercise()
     OpenGroup g{};
     CHECK(bm.AllocateSGEGroup(0, g).ok());
     CHECK(g.id == 0 && g.curAllocSlot == -1);
+    CHECK(!bm.IsReserved({g.wrGroupId, 0}));
     std::int64_t cursor = -1;
     ResponseView view{};
     CHECK(!bm.NextPublished(0, 1, cursor, view));
     std::vector<Reservation> many(1025);
     auto a = bm.AllocateSGEBuffer(g, {many.data(), 1023});
     CHECK(a.status.ok() && a.allocated == 1023);
+    CHECK(bm.IsReserved(many[1022].response) && !bm.IsReserved({g.wrGroupId, 1023}));
     auto b = bm.AllocateSGEBuffer(g, {many.data() + 1023, 2});
     CHECK(b.status.ok() && b.allocated == 1 && many[1023].response.slotId == 1023);
     CHECK(!bm.AllocateSGEBuffer(g, {many.data(), 1}).status.ok());
     bm.Rollback(g, {many.data(), 1});  // Non-tail withdrawal must have no effect.
-    CHECK(g.curAllocSlot == 1023);
+    CHECK(g.curAllocSlot == 1023 && bm.IsReserved(many[1023].response));
     bm.Rollback(g, {many.data(), 1024});
+    CHECK(!bm.IsReserved(many[0].response) && !bm.IsReserved(many[1023].response));
     CHECK(g.curAllocSlot == -1 && bm.AllocateSGEGroup(0, g).ok());
 
     Reservation slot{};
@@ -138,16 +139,11 @@ void Exercise()
     CHECK(slot.send->payload[64 + 4 + 15] == std::byte{0xa1});
     CHECK(slot.send->payload[64 + 36 + 4 + 15] == std::byte{0xa2});
     SealedGroup sealed{};
-    CHECK(!bm.SealSGEGroup(g, sealed).ok());
-    QpDebit debit;
-    debit.path = meta.path;
-    debit.pin = Pin();
-    debit.ioNum = 2;
-    auto ctx = std::make_shared<SubBatchContext>();
-    ctx->results.resize(2);
-    CHECK(bm.Associate(slot.response, {std::move(debit), Command::Load, ctx, {}}).ok());
+    // Completion owns the separate binding table. This test only drives physical slots.
+    CHECK(bm.IsReserved(slot.response) && !bm.IsReserved({g.wrGroupId, 1}));
+    CHECK(!bm.IsReserved({8, 0}) && !bm.IsReserved({g.wrGroupId, 1024}));
     CHECK(!bm.NextPublished(0, 1, cursor, view));
-    CHECK(bm.SealSGEGroup(g, sealed).ok());
+    CHECK(bm.SealSGEGroup(g, sealed).ok() && !bm.IsReserved(slot.response));
     CHECK(!bm.SealSGEGroup(g, sealed).ok());
     CHECK(!bm.NextPublished(1, 2, cursor, view));
     CHECK(bm.NextPublished(0, 2, cursor, view) && view.id == 0 && view.slotNum == 1);
@@ -157,17 +153,65 @@ void Exercise()
     codec::StorePosition(ring->head, 0);
     CHECK(bm.AllocateSGEGroup(0, g).ok() && g.id == 1 && g.wrGroupId != view.id);
     bm.Rollback(g, {});
-    CHECK(bm.Detach(slot.response).batch == ctx);
     bm.ReleaseInflightWQE();
     bm.MarkProcessed(slot.response);
     bm.MarkProcessed(slot.response);
     CHECK(!bm.ReleaseWRGroup(view.id).ok());
     memory.stopped = true;
-    CHECK(bm.ReleaseWRGroup(view.id).ok());
+    CHECK(bm.ReleaseWRGroup(view.id).ok() && !bm.IsReserved(slot.response));
     CHECK(!bm.ReleaseWRGroup(view.id).ok());
     CHECK(bm.Shutdown().ok() && memory.held == 0);
     CHECK(bm.Shutdown().ok());
 }
+
+void WaitForFullCredit()
+{
+    Memory memory;
+    BufferManager bm(memory);
+    IoLimits cfg{};
+    cfg.sendCores = cfg.workersPerCore = 1;
+    cfg.maxInflightWqe = 2 * kSlotsPerGroup;
+    CHECK(bm.Init(cfg).ok());
+    auto* ring = bm.Layout().rings.at(0).host;
+    std::vector<Reservation> slots(kSlotsPerGroup);
+    OpenGroup g{};
+    WRGroupId groups[2]{};
+    for (auto& id : groups) {
+        CHECK(bm.AllocateSGEGroup(0, g).ok());
+        id = g.wrGroupId;
+        auto a = bm.AllocateSGEBuffer(g, {slots.data(), slots.size()});
+        CHECK(a.status.ok() && a.allocated == slots.size());
+        SealedGroup sealed{};
+        CHECK(bm.SealSGEGroup(g, sealed).ok());
+        codec::StorePosition(ring->head, sealed.id);
+    }
+    CHECK(bm.AllocateSGEGroup(0, g).ok());
+    std::atomic<bool> entered{false}, done{false};
+    std::thread waiter([&] {
+        entered = true;
+        auto a = bm.AllocateSGEBuffer(g, {slots.data(), 2});
+        CHECK(a.status.ok() && a.allocated == 2 && a.exhaustedWqe);
+        done = true;
+    });
+    while (!entered) { std::this_thread::yield(); }
+    bm.ReleaseInflightWQE();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(!done);
+    bm.ReleaseInflightWQE();
+    waiter.join();
+    CHECK(done);
+    bm.Rollback(g, {slots.data(), 2});
+    memory.stopped = true;
+    std::size_t settled = 0;
+    for (auto id : groups) {
+        for (SlotId i = 0; i < kSlotsPerGroup; ++i) {
+            bm.MarkProcessed({id, i});
+            if (settled++ >= 2) { bm.ReleaseInflightWQE(); }
+        }
+        CHECK(bm.ReleaseWRGroup(id).ok());
+    }
+    CHECK(bm.Shutdown().ok() && memory.held == 0);
+}
 }  // namespace
 
-int main() { Exercise(); }
+int main() { Exercise(); WaitForFullCredit(); }

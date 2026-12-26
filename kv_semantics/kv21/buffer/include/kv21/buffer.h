@@ -6,7 +6,7 @@
 
 namespace kv::v21 {
 
-class BufferManager final : public Buffers, public ResponseSlots {
+class BufferManager final : public Buffers {
 public:
     explicit BufferManager(Provider&);
     ~BufferManager() override;
@@ -23,11 +23,8 @@ public:
     void ReleaseInflightWQE() noexcept override;
     Status CheckWritersStopped(WRGroupId) const override;
     Status ReleaseWRGroup(WRGroupId) override;
-    Status Associate(SlotKey, CommandRecord&&) override;
-    CommandRecord Withdraw(SlotKey) override;
+    bool IsReserved(SlotKey) const override;
     bool NextPublished(std::size_t, std::size_t, std::int64_t&, ResponseView&) override;
-    const CommandRecord& Lookup(SlotKey) const override;
-    CommandRecord Detach(SlotKey) override;
     void MarkProcessed(SlotKey) override;
 
 private:

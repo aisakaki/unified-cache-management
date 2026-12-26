@@ -4,11 +4,13 @@
 #include <cassert>
 #include <thread>
 #include <new>
+#include <type_traits>
 
 namespace kv::v21 {
 template<class P>
 void VerifyModel(Backend backend)
 {
+    static_assert(std::is_base_of_v<Provider, P> && !std::is_base_of_v<LabProvider, P>);
     bool npu = backend == Backend::NpuRoce;
     IoLimits limits{};
     limits.backend = backend;
@@ -29,6 +31,11 @@ void VerifyModel(Backend backend)
     ConnectionSpec spec{41,10,Target::M900,opts.sources[1],{}};
     NegotiatedPath path{};
     assert(p.CreateConnection(spec,path).ok() && path.nic==2 && path.qps.size()==3);
+    QpEvent event{};
+    assert(LabControls::InjectEvent(p, {{41, 0}, 1}).ok());
+    assert(p.PollQPEvent(event).ok() && event.path.connId == 41 && event.path.qpId == 0 &&
+           event.deviceEvent == 1 && stats->eventsConsumed == 1);
+    assert(p.PollQPEvent(event).code == StatusCode::IN_PROGRESS);
     std::byte payload[64]{};
     MemoryRegion region{MemoryType::HOST,reinterpret_cast<std::uintptr_t>(payload),sizeof(payload)};
     std::vector<RegisteredMemory> regs;
@@ -96,6 +103,7 @@ void VerifyModel(Backend backend)
         assert(stats->doorbells==3 && stats->failed==1 && stats->probes==5);
     }
     assert(p.Quiesce().ok() && p.DeleteConnection(41).ok());
+    assert(!LabControls::InjectEvent(p, {{41, 0}, 1}).ok());
     assert(p.Free(MemType::Mirror,layout.mirrorAddr).ok());
     assert(p.Free(MemType::Share,layout.shareAddr).ok());
     assert(p.Shutdown().ok() && !stats->allocated && !stats->mappings);
