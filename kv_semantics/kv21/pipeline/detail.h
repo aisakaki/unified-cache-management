@@ -13,8 +13,16 @@ struct SendPipeline::State {
     Buffers& buffers;
     ResponseSlots& bindings;
     Provider& provider;
-    std::optional<OpenGroup> curSGEGroup;
+    // Only the corresponding WorkerLooper may query, submit, cancel or flush.
+    struct Selection {
+        PathRequest request;
+        SelectedPath path;  // CM connection pin and connection-local QP index.
+        std::size_t limit;
+    };
+    std::optional<Selection> selection;
+    std::optional<OpenGroup> curSGEGroup;  // Handle only. Buffers owns both groups.
     std::vector<Reservation> pending;
+    FlushReport report;
     std::vector<Buffer> regions;
     std::vector<MrUse> resolved;
     Status PrepareCommand(const SelectedPath&, const SubBatch&, const BatchRef&);

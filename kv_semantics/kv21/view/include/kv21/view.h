@@ -23,8 +23,12 @@ public:
     ViewManager(const RouteBuilder&, LocalViewExchange*);
     ~ViewManager();
     Status Init(const ViewConfig&);
+    // Experimental source injection. Configure after Init and before Start.
+    Status SetAdaptor(SourceId, std::unique_ptr<ViewAdaptor>);
     Status RegisterViewUpdateListener(ViewListener&);  // Borrow until Stop joins notifier.
     Status Start();  // First candidate after both registrations.
+    // Trigger one serialized refresh without waiting for the timer.
+    Status RefreshOnce();
     Status Stop();
 
 private:

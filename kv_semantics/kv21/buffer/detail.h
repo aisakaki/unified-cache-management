@@ -13,10 +13,9 @@ struct BufferManager::State {
     std::unique_ptr<std::atomic<std::uint64_t>[]> wrGroupBitmap;
     struct HostResponseGroup {
         std::atomic<bool> published{false};  // Allocation alone never makes slots visible.
-        std::vector<std::optional<CommandRecord>> bindings;
     };
     std::unique_ptr<HostResponseGroup[]> responses;
-    Status ConsumeInflightWQE(std::size_t);
+    bool ConsumeInflightWQE(std::size_t, bool nonempty, bool& exhausted);
     Status ReleaseSGEGroup(WorkerId, GroupId);  // After safe head, before reusing.
     Status AllocateWRGroup(WRGroupId&);
     // Check physical capacity, shared offsets and representability before narrowing

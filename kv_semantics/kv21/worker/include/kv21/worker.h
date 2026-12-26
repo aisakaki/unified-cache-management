@@ -10,7 +10,8 @@ class Worker final : public TransportIngress, public ViewListener {
 public:
     Worker();
     ~Worker() override;
-    Status Start(const IoLimits&, SchedulerEvents&, Range<BatchSender* const> perWorker);
+    // Takes exclusive ownership, one sender per WorkerLooper. Stop joins before destruction.
+    Status Start(const IoLimits&, SchedulerEvents&, std::vector<std::unique_ptr<BatchSender>> perWorker);
     Status Stop();
     Status NotifyViewUpdate(SnapshotRef) override;
     Status AddSubTasks(const TaskRef&, Range<EnqueueOutcome>) override;

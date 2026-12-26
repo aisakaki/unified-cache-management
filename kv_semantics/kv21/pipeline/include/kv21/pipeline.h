@@ -12,7 +12,8 @@ public:
     SendPipeline(WorkerId, const IoLimits&, PathControl&, Buffers&, ResponseSlots&, Provider&);
     ~SendPipeline() override;
     BatchLimit GetBatchLimit(const PathRequest&) override;
-    SubmitResult SubmitBatch(const BatchLimit&, const SubBatch&, const BatchRef&) override;
+    SubmitResult SubmitBatch(const SubBatch&, const BatchRef&) override;
+    void CancelSelection() noexcept override;
     FlushReport Flush(FlushReason) override;
 
 private:

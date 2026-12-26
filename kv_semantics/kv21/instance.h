@@ -13,24 +13,39 @@
 
 namespace kv::v21 {
 
+// Explicit laboratory fixtures, independent from production config parsing.
+struct ReferenceOptions {
+    IoLimits limits{1,2,16,8192,Backend::CpuRoce,-1,std::chrono::milliseconds(2000),3,{}};
+    ConnectionOptions links{};
+    std::size_t scanners{1};
+    std::size_t virtualNodes{20};
+    std::vector<std::string> namespaces{"default"};
+};
 // Optional composition root. No change to CreateKvClient or the production vtable.
-// Dependencies are constructed before borrowers. Stop and join before reverse destruction.
+// CM borrows transport for probes. Stop the Worker-owned pipelines before
+// stopping completion and CM, while the buffer provider is still alive.
 class Instance final : private InstanceServices {
 public:
-    Instance(std::unique_ptr<Provider>, std::unique_ptr<LocalViewExchange>);
+    Instance(std::unique_ptr<Provider>, std::unique_ptr<LocalViewExchange>, ReferenceOptions = {});
+    // Tests inject a complete newer view, without pretending to have a live source.
+    Status PublishForTest(GlobalView, GlobalEpoch);
+    Status GetSnapshotForTest(std::uint64_t, SnapshotRef&) const;
     ~Instance() override;
     KvClient& Client() noexcept;
 
 private:
     Status Start(const KvClientConfig&, SchedulerEvents&) override;
     Status Stop() override;
+    Status DisconnectTimedOut(const BatchRef&) override;
+    ReferenceOptions options_;
+    unsigned stage_{};
+    std::mutex publication_;
     std::unique_ptr<Provider> provider_;
     std::unique_ptr<LocalViewExchange> exchange_;
     Router::Builder routes_;
     BufferManager buffers_;
     Worker transport_;
     ConnectionManager connections_;
-    std::vector<std::unique_ptr<SendPipeline>> pipelines_;
     WriteRspLooper responses_;
     ViewManager views_;
     Scheduler scheduler_;

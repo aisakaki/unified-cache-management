@@ -47,6 +47,9 @@ struct ViewConfig {
     std::chrono::minutes refreshInterval;
     std::chrono::minutes refreshTimeout;
 };
+
+bool SameEndpoint(const NodeEndpoint& a, const NodeEndpoint& b);
+
 struct SnapshotDiff {
     std::vector<NodeView> addViews;
     std::vector<NodeView> updateViews;

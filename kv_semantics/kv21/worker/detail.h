@@ -24,7 +24,7 @@ struct Worker::State {
         WorkerId workerId;
         std::optional<CurrentTask> curTask;  // Each Worker owns its own scheduling progress.
         std::vector<std::shared_ptr<NodeQueue>> subTaskQueueList;
-        BatchSender* pipeline;
+        std::unique_ptr<BatchSender> pipeline;
     };
     struct Draft {
         std::vector<ResolvedIo> staging;  // Bind batch.io after gathering non-contiguous items.

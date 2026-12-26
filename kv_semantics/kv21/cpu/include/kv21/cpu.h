@@ -6,9 +6,12 @@
 
 namespace kv::v21 {
 
+struct LabControls;  // Opaque, available only in the Host reference build.
+
 class CpuProvider final : public Provider {
 public:
     CpuProvider();
+    explicit CpuProvider(std::shared_ptr<LabControls> simulation);
     ~CpuProvider() override;
     Status Init(const IoLimits&, const ConnectionOptions&) override;
     Status Start(const BufferLayout&) override;
@@ -27,6 +30,7 @@ public:
     Status AsyncSend(const SealedGroup&, const MemAddr&, const MemAddr&) noexcept override;
 
 private:
+    friend struct LabControls;  // QP event injection stays outside the Provider API.
     struct State;
     std::unique_ptr<State> state_;
 };

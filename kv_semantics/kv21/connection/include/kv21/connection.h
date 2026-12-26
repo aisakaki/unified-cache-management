@@ -14,6 +14,8 @@ public:
     Status Start(const ConnectionOptions&);
     Status StopProbes();
     Status Stop();
+    // Lab composition preflight only. No IDs are reserved; Notify rechecks on commit.
+    Status ValidateViewUpdate(SnapshotRef) const;
     Status NotifyViewUpdate(SnapshotRef) override;
     Status GetSnapshot(std::uint64_t epoch, SnapshotRef&) const override;
     Availability SelectConnection(const PathRequest&, ConnectionChoice&) override;
@@ -23,6 +25,8 @@ public:
     Availability ConsumeQPInflight(const PathRequest&, const SelectedPath&, std::size_t realIoNum,
                                   TimePoint, QpDebit&) override;
     void ReleaseQPInflight(QpDebit) noexcept override;
+    // Experimental disconnect request. Does not settle IO or authorize memory reuse.
+    Status DisconnectTimedOut(PathId);
     Status GetQPState(PathId, QpState&) const;
     Status UpdateQPState(PathId, ChannelState);
     std::size_t GetAvailableInflight(ConnectionId, std::optional<QpId>) const;

@@ -37,9 +37,22 @@ struct IoResult {
 };
 struct SubBatchContext {
     std::optional<SlotKey> response;
+    std::atomic<bool> writersStopped{false};  // Independent of completion.
     std::vector<IoResult> results;  // Pre-sized; no references into WR storage.
     StatusCode commandStatus{StatusCode::IN_PROGRESS};  // Also used by directed probes.
     std::atomic<bool> completed{false};  // WriteRspLooper release, CompletionLooper acquire.
+
+    // The existing timeout bridge deduplicates reports per connection. Scheduling
+    // never observes a route, and retaining a result must not pin its connection.
+    bool SameTimeoutTarget(const SubBatchContext& other) const noexcept
+    {
+        return this == &other || (timeoutPath && other.timeoutPath &&
+                                 timeoutPath->connId == other.timeoutPath->connId);
+    }
+private:
+    friend class SendPipeline;
+    friend class Instance;
+    std::optional<PathId> timeoutPath;  // Written before handoff. Not a selection token.
 };
 using BatchRef = std::shared_ptr<SubBatchContext>;
 struct BatchSlice {
@@ -48,7 +61,7 @@ struct BatchSlice {
     std::size_t subTaskStart;
     std::size_t count;
 };
-enum class SliceState { Reserved, Grouped, HandedOff };
+enum class SliceState { Reserved, Grouped, HandedOff, Reverted };
 struct PendingSlice {
     BatchSlice slice;
     SliceState state;
@@ -65,6 +78,7 @@ struct SubTask {
     std::size_t cursor{};
     std::size_t retryTime{};
     std::vector<PendingSlice> batchSlices;
+    bool timedOut{};
     bool registrationClosed{};
     bool completionNotified{};
 };
@@ -98,11 +112,13 @@ public:
 class SchedulerEvents {
 public:
     virtual ~SchedulerEvents() = default;
-    // Existing shared-head baseline only. Worker-local FIFO remains under review.
+    // Scheduler owns the single sendTasks queue. Each Worker pins the head
+    // in its own curTask, with independent progress. No wait for responses.
     virtual TaskRef FrontSendTask() const = 0;
     // Conditional removal only after ALL workers are done with this head and dispatch is closed.
     virtual bool TryRetireHead(const TaskRef&) = 0;
     virtual void CompleteSubTask(SubTaskRef) = 0;
+    virtual Status DisconnectTimedOut(const BatchRef&) = 0;
 };
 
 }  // namespace kv::v21
