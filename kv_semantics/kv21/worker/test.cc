@@ -34,7 +34,6 @@ struct SchedulerStub final : SchedulerEvents {
     std::deque<TaskRef> fifo;
     std::atomic<bool> gate{false};
     std::atomic<unsigned> notifications{0};
-    std::atomic<unsigned> disconnects{0};
     std::atomic<unsigned> retired{0};
 
     TaskRef FrontSendTask() const override
@@ -48,7 +47,7 @@ struct SchedulerStub final : SchedulerEvents {
         if (fifo.empty() || task != fifo.front() || !task->dispatchClosed) { return false; }
         for (auto& child : task->subTasks) {
             std::lock_guard<std::mutex> progress(child->progressLock);
-            if (!child->registrationClosed) { return false; }
+            if (!child->registrationClosed && !child->deferredError) { return false; }
         }
         fifo.pop_front();
         ++retired;
@@ -61,12 +60,6 @@ struct SchedulerStub final : SchedulerEvents {
         REQUIRE(s.registrationClosed && s.completionNotified && s.batchSlices.empty() && !s.keepAlive);
         REQUIRE(source.owner->remaining.fetch_sub(1) > 0);
         ++notifications;
-    }
-    Status DisconnectTimedOut(const BatchRef& batch) override
-    {
-        REQUIRE(batch && !batch->results.empty());
-        ++disconnects;
-        return Status::OK();
     }
 };
 
@@ -87,7 +80,10 @@ struct SenderStub final : BatchSender {
     std::vector<BatchRef> sent;
     std::vector<std::vector<std::uint32_t>> inputs;
     std::atomic<Availability> available{Availability::Ready};
-    std::atomic<unsigned> lookups{0};
+    mutable std::atomic<unsigned> lookups{0};
+    std::atomic<NodeId> pressureNode{0};
+    NodeCredits* credits{};
+    std::vector<NodeId> nodes;
     std::atomic<bool> holdSelection{false}, paused{false};
     std::atomic<unsigned> canceled{0};
     std::atomic<unsigned> submitted{0};
@@ -97,7 +93,9 @@ struct SenderStub final : BatchSender {
     std::atomic<bool> failOnce{false};
     std::atomic<bool> blockAfterFirst{false};
     bool early{};
-    bool revert{};
+    bool pendingOnce{};
+    bool losePathOnSubmit{};
+    std::atomic<bool> holdSeal{false};
     std::optional<std::uint32_t> badOffset;
     NodeId expected{10};
 
@@ -121,10 +119,16 @@ struct SenderStub final : BatchSender {
         selected = false;
         ++canceled;
     }
+    Availability HasAvailableConnection(const PathRequest& request) const override
+    {
+        REQUIRE(request.node % 2 == expected % 2);
+        ++lookups;
+        if (request.node == pressureNode) { return Availability::NoCredit; }
+        return available.load();
+    }
     BatchLimit GetBatchLimit(const PathRequest& request) override
     {
-        REQUIRE(request.node == expected);
-        ++lookups;
+        REQUIRE(request.node % 2 == expected % 2);
         CheckOwner();
         REQUIRE(!selected);
         const auto status = available.load();
@@ -142,6 +146,9 @@ struct SenderStub final : BatchSender {
         REQUIRE(selected);
         selected = false;
         REQUIRE(ref->results.size() == batch.io.size);
+        if (losePathOnSubmit) {
+            return {SubmitState::NoPath, Status::Error(StatusCode::CONNECTION_ERROR, "path lost"), {}};
+        }
         if (failOnce.exchange(false)) {
             return {SubmitState::RolledBack, Status::Error(StatusCode::RESOURCE_BUSY, "ring full"), {}};
         }
@@ -165,10 +172,13 @@ struct SenderStub final : BatchSender {
             REQUIRE(batch.io.data[i].kvns == batch.kvns);
             inputs.back().push_back(batch.io.data[i].offset);
         }
+        REQUIRE(credits->AddNodeWQE(batch.request.node, 1).ok());
+        nodes.push_back(batch.request.node);
         pending.push_back(ref);
         if (blockAfterFirst.exchange(false)) { available = Availability::NoCredit; }
         SubmitResult out{SubmitState::Grouped, Status::OK(), {}};
         if (early) {
+            REQUIRE(credits->ReduceNodeWQE(batch.request.node, 1).ok());
             Reply(ref);
             out.flush = Drain();
         }
@@ -186,15 +196,22 @@ struct SenderStub final : BatchSender {
     {
         ++flushes;
         FlushReport report;
-        report.affected.swap(pending);
-        if (revert) {
-            report.state = FlushState::Reverted;
-            report.status = Status::Error(StatusCode::IO_ERROR, "injected before send");
-        } else {
-            report.state = FlushState::HandedOff;
-            sent.insert(sent.end(), report.affected.begin(), report.affected.end());
+        if (pendingOnce || holdSeal) {
+            pendingOnce = false;
+            report.state = FlushState::Pending;
+            report.status = Status::Error(StatusCode::RESOURCE_BUSY, "injected pending seal");
+            return report;
         }
+        report.affected.swap(pending);
+        report.state = FlushState::HandedOff;
+        sent.insert(sent.end(), report.affected.begin(), report.affected.end());
         return report;
+    }
+    void Respond(std::size_t index, bool stopped = true)
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        REQUIRE(credits->ReduceNodeWQE(nodes.at(index), 1).ok());
+        Reply(sent.at(index), stopped);
     }
     BatchRef Sent(std::size_t index)
     {
@@ -237,15 +254,16 @@ struct Fixture {
     SenderStub& b{*second};
     Worker worker;
 
-    Fixture()
+    explicit Fixture(int maxNodes = 32, std::chrono::milliseconds timeout = 30s)
     {
         b.expected = 11;
         IoLimits limits{};
         limits.sendCores = 1;
         limits.workersPerCore = 2;
         limits.batchIo = 32;
-        limits.subTaskTimeout = 30s;
-        limits.pathRetryLimit = 2;
+        limits.ioSendTimeout = timeout;
+        limits.maxInflightNode = maxNodes;
+        a.credits = b.credits = &worker;
         a.destroyed = b.destroyed = &destroyed;
         std::vector<std::unique_ptr<BatchSender>> pipes;
         pipes.push_back(std::move(first));
@@ -273,13 +291,6 @@ struct Fixture {
     }
 };
 
-void AdvanceDeadline(SubTask& sub)
-{
-    std::lock_guard<std::mutex> guard(sub.progressLock);
-    REQUIRE(sub.deadline > std::chrono::steady_clock::now());
-    sub.deadline = std::chrono::steady_clock::now() - 1ms;
-}
-
 void EnqueueAndNotify()
 {
     Fixture f;
@@ -300,7 +311,7 @@ void EnqueueAndNotify()
     task->dispatchClosed = true;
     f.scheduler.gate = true;
     Await([&] { return f.a.Sent(0) != nullptr; });
-    Reply(f.a.Sent(0));
+    f.a.Respond(0);
     Await([&] { return f.scheduler.notifications == 1; });
     REQUIRE(f.a.submitted == 1 && !f.b.submitted);
     f.Stop();
@@ -332,12 +343,13 @@ void ClosedDuringSelection()
     auto next = MakeTask(2, 1);
     f.a.holdSelection = true;
     f.Queue(first);
-    f.Queue(next);
     f.scheduler.gate = true;
     Await([&] { return f.a.paused.load(); });
-    AdvanceDeadline(*first->subTasks.front());
+    REQUIRE(f.worker.NotifyViewUpdate(View({11})).ok());
     Await([&] { return f.scheduler.notifications == 1; });
-    REQUIRE(first->result.entryStatus.front().code == StatusCode::TIMEOUT);
+    REQUIRE(first->result.entryStatus.front().code == StatusCode::CONNECTION_ERROR);
+    REQUIRE(f.worker.NotifyViewUpdate(View({10, 11})).ok());
+    f.Queue(next);
     f.a.holdSelection = false;
     Await([&] { return f.a.Sent(0) != nullptr; });
     REQUIRE(f.a.canceled == 1 && f.a.lookups == 2 && f.a.submitted == 1);
@@ -345,7 +357,7 @@ void ClosedDuringSelection()
         std::lock_guard<std::mutex> guard(f.a.lock);
         REQUIRE(f.a.inputs.at(0).size() == 1 && f.a.inputs.at(0).front() == 200);
     }
-    Reply(f.a.Sent(0));
+    f.a.Respond(0);
     Await([&] { return f.scheduler.notifications == 2; });
     f.Stop();
 }
@@ -372,13 +384,13 @@ void ReverseSlices()
         std::lock_guard<std::mutex> guard(f.a.lock);
         REQUIRE(f.a.inputs[0][0] == 100 && f.a.inputs[0][12] == 200 && f.a.inputs[1][0] == 237);
     }
-    Reply(y, false);  // Available to Backfill before the WR group can be released.
+    f.a.Respond(1, false);  // Available to Backfill before the WR group can be released.
     Await([&] {
         std::lock_guard<std::mutex> guard(b->subTasks[0]->progressLock);
         return b->result.entryStatus[37].code == StatusCode::OK;
     });
     REQUIRE(f.scheduler.notifications == 0);
-    Reply(x);
+    f.a.Respond(0);
     Await([&] { return f.scheduler.notifications == 1; });
     REQUIRE(a->remaining == 0 && b->remaining == 1);
     y->writersStopped = true;
@@ -411,12 +423,12 @@ void SharedHead()
     Await([&] { return f.a.Sent(1) && f.b.Sent(0); });
     REQUIRE(f.a.Sent(1)->results.size() == 20 && f.b.Sent(0)->results.size() == 1);
     REQUIRE(!f.scheduler.notifications);
-    Reply(f.a.Sent(0));
-    Reply(f.a.Sent(1));
+    f.a.Respond(0);
+    f.a.Respond(1);
     REQUIRE(f.a.owner != f.b.owner);
-    Reply(f.b.Sent(0));
+    f.b.Respond(0);
     Await([&] { return f.scheduler.notifications == 3; });
-    REQUIRE(a->subTasks[1]->retryTime == 0);
+    REQUIRE(!a->subTasks[1]->deferredError);
     f.Stop();
 }
 
@@ -496,24 +508,26 @@ void SubmissionFaults()
     }
     {
         Fixture f;
-        f.a.revert = true;
+        f.a.pendingOnce = true;
         auto a = MakeTask(1, 3);
         f.Queue(a);
         f.scheduler.gate = true;
+        Await([&] { return f.a.Sent(0) != nullptr; });
+        REQUIRE(f.a.submitted == 1 && f.a.flushes == 2 && !f.scheduler.notifications);
+        f.a.Respond(0);
         Await([&] { return f.scheduler.notifications == 1; });
-        REQUIRE(f.a.submitted == 1 && !f.a.Sent(0));
-        REQUIRE(a->result.entryStatus[2].code == StatusCode::IO_ERROR);
+        REQUIRE(a->result.entryStatus[2].ok());
         f.Stop();
     }
     {
-        Fixture f;
+        Fixture f(1, 10ms);
         f.a.available = Availability::NoPath;
         auto a = MakeTask(1, 1);
         f.Queue(a);
         f.scheduler.gate = true;
         Await([&] { return f.scheduler.notifications == 1; });
-        REQUIRE(f.a.lookups == 3 && a->subTasks[0]->retryTime == 2);
-        REQUIRE(a->result.entryStatus[0].code == StatusCode::CONNECTION_ERROR);
+        REQUIRE(f.a.lookups >= 2 && !f.a.submitted);
+        REQUIRE(a->result.entryStatus[0].code == StatusCode::TIMEOUT);
         f.Stop();
     }
 }
@@ -528,7 +542,7 @@ void ProbeOnly()
     a.reset();
     Await([&] { return f.a.Sent(0) != nullptr; });
     REQUIRE(f.a.probes == 1 && !held.expired());
-    Reply(f.a.Sent(0));
+    f.a.Respond(0);
     Await([&] { return held.expired(); });
     auto b = MakeTask(0, 0);
     b->subTasks[0]->keepAlive = Probe{10, {41, 2}};
@@ -541,7 +555,7 @@ void ProbeOnly()
     f.Stop();
 }
 
-void DeleteAndExpire()
+void DeleteAndDrain()
 {
     {
         Fixture f;
@@ -553,42 +567,14 @@ void DeleteAndExpire()
         Await([&] { return f.a.Sent(0) && f.a.lookups > 1; });
         REQUIRE(f.worker.NotifyViewUpdate(View({11})).ok());
         REQUIRE(f.worker.NotifyViewUpdate(View({10, 11})).ok());
-        Reply(f.a.Sent(0));
+        f.a.Respond(0);
         Await([&] { return f.scheduler.notifications == 1; });
         REQUIRE(f.a.submitted == 1 && a->result.entryStatus[0].ok());
         REQUIRE(a->result.entryStatus[1].code == StatusCode::CONNECTION_ERROR);
         f.Stop();
     }
     {
-        Fixture f;
-        auto a = MakeTask(8, 1);
-        f.Queue(a);
-        AdvanceDeadline(*a->subTasks[0]);  // Before the scheduler exposes its head.
-        Await([&] { return f.scheduler.notifications == 1; });
-        REQUIRE(a->result.entryStatus[0].code == StatusCode::TIMEOUT);
-        REQUIRE(!f.scheduler.disconnects && !f.a.submitted);
-        f.Stop();
-    }
-    {
-        Fixture f;
-        f.a.limit = 1;
-        auto a = MakeTask(7, 2);
-        f.Queue(a);
-        f.scheduler.gate = true;
-        Await([&] { return f.a.Sent(1) != nullptr; });
-        Reply(f.a.Sent(0), false);
-        AdvanceDeadline(*a->subTasks[0]);
-        Await([&] { return f.scheduler.disconnects == 1; });
-        REQUIRE(!f.scheduler.notifications);
-        Reply(f.a.Sent(1));
-        f.a.Sent(0)->writersStopped = true;
-        Await([&] { return f.scheduler.notifications == 1; });
-        REQUIRE(a->result.entryStatus[0].ok());
-        REQUIRE(a->result.entryStatus[1].code == StatusCode::TIMEOUT);
-        f.Stop();
-    }
-    {
-        Fixture f;
+        Fixture f(1, 1ms);
         auto a = MakeTask(8, 2);
         auto b = MakeTask(9, 4);
         f.Queue(a);
@@ -597,19 +583,217 @@ void DeleteAndExpire()
         Await([&] { return f.a.Sent(0) != nullptr; });
         auto batch = f.a.Sent(0);
         REQUIRE(batch->results.size() == 6);
-        AdvanceDeadline(*a->subTasks[0]);
-        Await([&] { return f.scheduler.disconnects == 1; });
-        Reply(batch, false);  // Late success, DMA not yet confirmed stopped.
+        std::this_thread::sleep_for(4ms);  // No elapsed SubTask timeout.
+        f.a.Respond(0, false);
         REQUIRE(f.worker.Stop().code == StatusCode::RESOURCE_BUSY);
-        REQUIRE(f.destroyed == 0);
-        REQUIRE(!f.scheduler.notifications);
+        REQUIRE(f.destroyed == 0 && !f.scheduler.notifications);
         batch->writersStopped = true;
         Await([&] { return f.scheduler.notifications == 2; });
-        REQUIRE(f.scheduler.disconnects == 1);
-        REQUIRE(a->subTasks[0]->timedOut && !b->subTasks[0]->timedOut);
-        REQUIRE(a->result.entryStatus[0].code == StatusCode::TIMEOUT && b->result.entryStatus[0].ok());
+        REQUIRE(a->result.entryStatus[0].ok() && b->result.entryStatus[0].ok());
         f.Stop();
     }
+}
+
+void NodeCreditsAndRescan()
+{
+    Fixture f(1, 1ms);
+    REQUIRE(!f.worker.AddNodeWQE(10, 1).ok() && !f.worker.ReduceNodeWQE(10, 1).ok());
+    REQUIRE(f.worker.NotifyViewUpdate(View({10, 11, 12})).ok());
+    // Both nodes belong to one Worker. Three single-IO commands per node.
+    f.a.limit = 1;
+    auto a = MakeTask(1, 6);
+    a->subTasks.front()->originalIndices = {0, 2, 4};
+    auto other = std::make_unique<SubTask>();
+    other->nodeId = 12;
+    other->originalIndices = {1, 3, 5};
+    a->subTasks.push_back(std::move(other));
+    a->remaining = 2;
+    f.Queue(a);
+    f.scheduler.gate = true;
+    Await([&] { return f.a.Sent(2) != nullptr; });
+    NodeId first;
+    {
+        std::lock_guard<std::mutex> guard(f.a.lock);
+        first = f.a.nodes.front();
+        REQUIRE(f.a.nodes.size() == 3 && f.a.nodes[1] == first && f.a.nodes[2] == first);
+    }
+    REQUIRE(!f.worker.ReduceNodeWQE(first, 4).ok());
+    f.a.Respond(2);
+    f.a.Respond(0);
+    std::this_thread::sleep_for(4ms);
+    REQUIRE(!f.a.Sent(3) && !f.scheduler.notifications);
+    f.a.Respond(1);
+    Await([&] { return f.a.Sent(5) != nullptr; });
+    REQUIRE(!f.worker.ReduceNodeWQE(first, 1).ok());
+    {
+        std::lock_guard<std::mutex> guard(f.a.lock);
+        for (std::size_t i = 3; i < 6; ++i) { REQUIRE(f.a.nodes[i] != first); }
+    }
+    for (std::size_t i = 3; i < 6; ++i) { f.a.Respond(i); }
+    Await([&] { return f.scheduler.notifications == 2; });
+    for (const auto& status : a->result.entryStatus) { REQUIRE(status.ok()); }
+    f.Stop();
+}
+
+void NodeAdmissionAcrossWorkers()
+{
+    for (int maxNodes : {1, -1}) {
+        Fixture f(maxNodes, 1ms);
+        auto a = MakeTask(1, 1);
+        auto b = MakeTask(2, 1, 11);
+        f.Queue(a);
+        f.Queue(b);
+        f.scheduler.gate = true;
+        Await([&] { return f.a.Sent(0) && f.b.lookups; });
+        if (maxNodes == 1) {
+            std::this_thread::sleep_for(4ms);
+            REQUIRE(!f.b.submitted && !f.scheduler.notifications);
+        } else {
+            Await([&] { return f.b.Sent(0) != nullptr; });
+        }
+        f.a.Respond(0);
+        Await([&] { return f.b.Sent(0) != nullptr; });
+        f.b.Respond(0);
+        Await([&] { return f.scheduler.notifications == 2; });
+        REQUIRE(a->result.entryStatus[0].ok() && b->result.entryStatus[0].ok());
+        f.Stop();
+    }
+}
+
+void ErrorRecoveryAndPressure()
+{
+    Fixture f(1, 50ms);
+    f.a.available = Availability::NoPath;
+    auto a = MakeTask(1, 1);
+    auto b = MakeTask(2, 1, 11);
+    f.Queue(a);
+    f.Queue(b);
+    f.scheduler.gate = true;
+    Await([&] { return f.b.Sent(0) && f.scheduler.retired == 2; });
+    REQUIRE(!f.a.submitted && !f.scheduler.notifications);
+    f.a.available = Availability::NoCredit;
+    std::this_thread::sleep_for(70ms);
+    REQUIRE(!f.a.submitted && !f.scheduler.notifications);
+    f.a.available = Availability::Ready;
+    f.b.Respond(0);
+    Await([&] { return f.a.Sent(0) != nullptr; });
+    f.a.Respond(0);
+    Await([&] { return f.scheduler.notifications == 2; });
+    REQUIRE(a->result.entryStatus[0].ok() && b->result.entryStatus[0].ok());
+    f.Stop();
+}
+
+void RescanLosesPath()
+{
+    Fixture f(1, 10ms);
+    f.a.limit = 1;
+    f.a.blockAfterFirst = true;
+    auto a = MakeTask(1, 2);
+    f.Queue(a);
+    f.scheduler.gate = true;
+    Await([&] { return f.a.Sent(0) != nullptr; });
+    f.a.available = Availability::NoPath;
+    std::this_thread::sleep_for(20ms);
+    REQUIRE(!f.scheduler.retired && !f.scheduler.notifications);
+    f.a.Respond(0, false);  // WQE is now zero but the response group still has live writers.
+    Await([&] {
+        std::lock_guard<std::mutex> guard(a->subTasks[0]->progressLock);
+        return a->subTasks[0]->registrationClosed;
+    });
+    REQUIRE(f.a.submitted == 1 && !f.scheduler.notifications);
+    f.a.Sent(0)->writersStopped = true;
+    Await([&] { return f.scheduler.notifications == 1; });
+    REQUIRE(a->result.entryStatus[0].code == StatusCode::TIMEOUT);
+    REQUIRE(a->result.entryStatus[1].code == StatusCode::TIMEOUT);
+    f.Stop();
+}
+
+void LossAtAdmissionAndPendingStop()
+{
+    {
+        Fixture f(1, 5ms);
+        f.a.losePathOnSubmit = true;
+        auto a = MakeTask(1, 1);
+        f.Queue(a);
+        f.scheduler.gate = true;
+        Await([&] { return f.scheduler.notifications == 1; });
+        REQUIRE(f.a.submitted > 1 && !f.a.Sent(0));
+        REQUIRE(a->result.entryStatus[0].code == StatusCode::TIMEOUT);
+        f.Stop();
+    }
+    {
+        Fixture f(1);
+        f.a.holdSeal = true;
+        auto a = MakeTask(1, 1);
+        f.Queue(a);
+        f.scheduler.gate = true;
+        Await([&] { return f.a.flushes > 1; });
+        REQUIRE(f.worker.Stop().code == StatusCode::RESOURCE_BUSY);
+        REQUIRE(!f.scheduler.notifications && f.a.submitted == 1);
+        f.a.holdSeal = false;
+        Await([&] { return f.a.Sent(0) != nullptr; });
+        f.a.Respond(0);
+        f.Stop();
+        REQUIRE(f.scheduler.notifications == 1 && a->result.entryStatus[0].ok());
+    }
+}
+
+void PressureDoesNotAgeError()
+{
+    // Exercise QP pressure and, separately, a ready path blocked by the Node cap.
+    for (auto pressure : {Availability::Ready, Availability::NoCredit}) {
+        Fixture f(1, 40ms);
+        f.a.available = Availability::NoPath;
+        auto a = MakeTask(1, 1);
+        auto b = MakeTask(2, 1, 11);
+        f.Queue(a);
+        f.Queue(b);
+        f.scheduler.gate = true;
+        Await([&] { return f.b.Sent(0) && f.scheduler.retired == 2; });
+        f.a.available = pressure;
+        const auto checks = f.a.lookups.load();
+        Await([&] { return f.a.lookups > checks + 2; });
+        std::this_thread::sleep_for(55ms);
+        REQUIRE(!f.a.submitted && !f.scheduler.notifications);
+        f.a.available = Availability::NoPath;
+        const auto retry = f.a.lookups.load();
+        Await([&] { return f.a.lookups > retry + 2 || f.scheduler.notifications; });
+        {
+            std::lock_guard<std::mutex> guard(a->subTasks[0]->progressLock);
+            REQUIRE(!a->subTasks[0]->registrationClosed);
+        }
+        Await([&] { return f.scheduler.notifications == 1; });
+        REQUIRE(a->result.entryStatus[0].code == StatusCode::TIMEOUT);
+        f.b.Respond(0);
+        f.Stop();
+    }
+}
+
+void SharedErrorClock()
+{
+    Fixture f(1, 40ms);
+    REQUIRE(f.worker.NotifyViewUpdate(View({10, 12})).ok());
+    auto a = MakeTask(1, 2);
+    a->subTasks.front()->originalIndices = {0};
+    auto other = std::make_unique<SubTask>();
+    other->nodeId = 12;
+    other->originalIndices = {1};
+    a->subTasks.push_back(std::move(other));
+    a->remaining = 2;
+    f.a.available = Availability::NoPath;
+    f.Queue(a);
+    f.scheduler.gate = true;
+    Await([&] { return f.scheduler.retired == 1; });
+    f.a.pressureNode = 10;
+    Await([&] { return f.scheduler.notifications == 1; });
+    REQUIRE(a->result.entryStatus[1].code == StatusCode::TIMEOUT);
+    REQUIRE(a->remaining == 1 && !f.a.submitted);
+    f.a.available = Availability::Ready;
+    f.a.pressureNode = 0;
+    Await([&] { return f.a.Sent(0) != nullptr; });
+    f.a.Respond(0);
+    f.Stop();
+    REQUIRE(a->result.entryStatus[0].ok() && f.scheduler.notifications == 2);
 }
 }  // namespace
 
@@ -623,6 +807,13 @@ int main()
     ConcurrentCompletion();
     SubmissionFaults();
     ProbeOnly();
-    DeleteAndExpire();
-    std::puts("W01-W09 PASS");
+    DeleteAndDrain();
+    NodeCreditsAndRescan();
+    NodeAdmissionAcrossWorkers();
+    ErrorRecoveryAndPressure();
+    RescanLosesPath();
+    LossAtAdmissionAndPendingStop();
+    PressureDoesNotAgeError();
+    SharedErrorClock();
+    std::puts("W01-W16 PASS");
 }

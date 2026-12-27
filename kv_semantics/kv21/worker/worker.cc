@@ -19,6 +19,109 @@ Worker::~Worker()
     }
 }
 
+Worker::State::InflightNodes::Node Worker::State::InflightNodes::Get(NodeId id) const
+{
+    if (partitions.empty()) { return {}; }
+    auto slot = std::atomic_load(&partitions[id % partitions.size()]);
+    if (!slot) { return {}; }
+    auto it = slot->find(id);
+    return it == slot->end() || !it->second->active.load() ? Node{} : it->second;
+}
+
+bool Worker::State::InflightNodes::Allocate(NodeQueue& q, bool blockingAcquire)
+{
+    const auto id = q.node;
+    const auto owner = id % partitions.size();
+    // Only this Worker writes retained. A retained node cannot be reaped by
+    // the response path, so another batch for it need not enter admission.
+    if (auto node = Get(id); node && node->retained) { return !q.deleting; }
+    std::unique_lock<std::mutex> lock(admission);
+    if (stopping || q.deleting) { return false; }
+    if (auto existing = Get(id)) {
+        existing->retained = true;
+        return true;
+    }
+    auto room = [&] { return limit == -1 || count.load() < static_cast<std::size_t>(limit); };
+    if (!waiters.empty() || !room()) {
+        if (!blockingAcquire) { return false; }
+        // Only the queue head may take a freed credit. Do not park a Worker
+        // with an unflushed group or a rescan capable of releasing a credit.
+        waiters.push_back(owner);
+        available.wait(lock, [&] {
+            return stopping || q.deleting || (waiters.front() == owner && room());
+        });
+        waiters.erase(std::find(waiters.begin(), waiters.end(), owner));
+        available.notify_all();
+        if (stopping || q.deleting) { return false; }
+    }
+    auto slot = std::atomic_load(&partitions[owner]);
+    auto next = std::make_shared<Partition>();
+    if (slot) {
+        for (const auto& pair : *slot) {
+            if (pair.second->active) { next->insert(pair); }
+        }
+    }
+    next->emplace(id, std::make_shared<InflightNode>(id));
+    ++count;
+    std::atomic_store(&partitions[owner], std::shared_ptr<const Partition>(std::move(next)));
+    return true;
+}
+
+void Worker::State::InflightNodes::Reclaim(const Node& node)
+{
+    // Caller holds admission. Logical removal immediately hides the record.
+    // Rebuild the partition on insertion, never allocate in the response path.
+    if (!node->active || node->retained || node->wqeNum.load()) { return; }
+    node->active = false;
+    --count;
+    if (!waiters.empty()) { available.notify_all(); }
+}
+
+void Worker::State::InflightNodes::Release(NodeId id)
+{
+    std::lock_guard<std::mutex> lock(admission);
+    if (auto node = Get(id)) {
+        node->retained = false;
+        Reclaim(node);
+    }
+}
+
+void Worker::State::InflightNodes::Stop()
+{
+    std::lock_guard<std::mutex> lock(admission);
+    stopping = true;
+    available.notify_all();
+}
+
+Status Worker::AddNodeWQE(NodeId id, std::size_t amount) noexcept
+{
+    auto node = state_->inflightNodes.Get(id);
+    if (!node) { return {StatusCode::NOT_FOUND, {}}; }
+    auto before = node->wqeNum.load();
+    do {
+        if (!amount || amount > std::numeric_limits<std::size_t>::max() - before) {
+            return {StatusCode::INVALID_ARGUMENT, {}};
+        }
+    } while (!node->wqeNum.compare_exchange_weak(before, before + amount));
+    return Status::OK();
+}
+
+Status Worker::ReduceNodeWQE(NodeId id, std::size_t amount) noexcept
+{
+    auto& table = state_->inflightNodes;
+    auto node = table.Get(id);
+    if (!node) { return {StatusCode::NOT_FOUND, {}}; }
+    auto before = node->wqeNum.load();
+    do {
+        if (!amount || amount > before) { return {StatusCode::INVALID_ARGUMENT, {}}; }
+    } while (!node->wqeNum.compare_exchange_weak(before, before - amount));
+    if (before == amount) {
+        std::lock_guard<std::mutex> lock(table.admission);
+        table.Reclaim(node);
+    }
+    return Status::OK();
+}
+
 Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
                      std::vector<std::unique_ptr<BatchSender>> pipelines)
 {
@@ -30,7 +133,8 @@ Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
     if (!limits.sendCores || !limits.workersPerCore || pipelines.empty() ||
         limits.sendCores > std::numeric_limits<std::size_t>::max() / limits.workersPerCore ||
         limits.sendCores * limits.workersPerCore != pipelines.size() ||
-        !limits.batchIo || limits.subTaskTimeout.count() < 0) {
+        !limits.batchIo || limits.ioSendTimeout.count() < 0 ||
+        limits.maxInflightNode == 0 || limits.maxInflightNode < -1) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "invalid worker limits");
     }
     for (const auto& pipeline : pipelines) {
@@ -42,6 +146,9 @@ Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
     st.scheduler = &scheduler;
     st.limits = limits;
     try {
+        st.inflightNodes.partitions.assign(pipelines.size(), {});
+        st.inflightNodes.limit = limits.maxInflightNode;
+        st.inflightNodes.stopping = false;
         st.workers.resize(pipelines.size());
         for (std::size_t i = 0; i < pipelines.size(); ++i) {
             auto& c = st.workers[i];
@@ -62,6 +169,7 @@ Status Worker::Start(const IoLimits& limits, SchedulerEvents& scheduler,
             throw;
         }
     } catch (...) {
+        st.inflightNodes.Stop();
         st.wake.notify_all();
         for (auto& t : st.threads) { t.join(); }
         if (st.completion.joinable()) { st.completion.join(); }
@@ -81,11 +189,17 @@ Status Worker::Stop()
         std::lock_guard<std::mutex> lock(st.tableLock);
         st.stopping = true;
     }
+    st.inflightNodes.Stop();
     st.wake.notify_all();
-    for (auto& t : st.threads) { t.join(); }
-    st.threads.clear();
+    // A pending seal still belongs to the Worker. Never block the caller in
+    // join while a producer or a response needs to retry.
     if (st.outstanding.load() != 0) {
         return Status::Error(StatusCode::RESOURCE_BUSY, "waiting for command settlement or stopped writers");
+    }
+    for (auto& t : st.threads) { t.join(); }
+    st.threads.clear();
+    if (st.inflightNodes.count.load() != 0) {
+        return Status::Error(StatusCode::RESOURCE_BUSY, "waiting for node credits");
     }
     st.completion.join();
     // Drop pipeline references outside the queue lock, while CM/BM and the
@@ -125,6 +239,11 @@ Status Worker::NotifyViewUpdate(SnapshotRef snapshot)
             std::lock_guard<std::mutex> qguard(pair.second->lock);
             pair.second->deleting = true;
         }
+    }
+    // Pair with the wait predicate so a removed queue cannot strand a waiter.
+    {
+        std::lock_guard<std::mutex> guard(st.inflightNodes.admission);
+        st.inflightNodes.available.notify_all();
     }
     st.nodes.swap(next);
     for (auto& c : st.workers) {
@@ -183,7 +302,7 @@ Status Worker::AddSubTasks(const TaskRef& task, Range<EnqueueOutcome> outcomes)
         {
             std::lock_guard<std::mutex> queue(it->second->lock);
             std::lock_guard<std::mutex> guard(sub->progressLock);
-            if (sub->deadline != TimePoint{} || sub->registrationClosed) { continue; }
+            if (sub->enqueued || sub->registrationClosed) { continue; }
             std::lock_guard<std::mutex> add(st.pendingLock);
             it->second->items.push_back(entry);
             try {
@@ -193,11 +312,7 @@ Status Worker::AddSubTasks(const TaskRef& task, Range<EnqueueOutcome> outcomes)
                 result.status = Status::Error(StatusCode::INTERNAL_ERROR, "completion registration");
                 continue;
             }
-            const auto now = Clock::now();
-            const auto maximum = std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::max() - now);
-            const auto timeout = st.limits.subTaskTimeout;
-            // As in develop TaskDeadline, zero disables the transport timer.
-            sub->deadline = !timeout.count() || timeout >= maximum ? TimePoint::max() : now + timeout;
+            sub->enqueued = true;
             ++st.outstanding;
             result.status = Status::OK();
             ++accepted;
@@ -240,17 +355,100 @@ void Worker::State::CloseTail(SubTaskRef source, StatusCode code)
     sub.registrationClosed = true;
 }
 
+void Worker::State::ErrorTask::UpdateClock(TimePoint now)
+{
+    if (pressured.size() == errorNodes.size()) {
+        if (!pausedAt) { pausedAt = now; }
+    } else if (pausedAt) {
+        excluded += now - *pausedAt;
+        pausedAt.reset();
+    }
+}
+
+void Worker::State::ErrorTask::Remove(NodeId id)
+{
+    if (errorNodes.erase(id)) {
+        pressured.erase(id);
+        UpdateClock(Clock::now());
+    }
+}
+
+void Worker::State::RemoveError(Cursor& c, TaskId task, NodeId id)
+{
+    auto it = c.errorTasks.find(task);
+    if (it == c.errorTasks.end()) { return; }
+    it->second.Remove(id);
+    if (it->second.errorNodes.empty()) { c.errorTasks.erase(it); }
+}
+
+void Worker::State::ClearRescan(Cursor& c, TaskId task, NodeId id)
+{
+    auto it = c.rescanTasks.find(task);
+    if (it == c.rescanTasks.end()) { return; }
+    it->second.erase(id);
+    if (it->second.empty()) { c.rescanTasks.erase(it); }
+}
+
+void Worker::State::DropQueue(Cursor& c, NodeId id)
+{
+    for (auto it = c.errorTasks.begin(); it != c.errorTasks.end();) {
+        it->second.Remove(id);
+        if (it->second.errorNodes.empty()) { it = c.errorTasks.erase(it); }
+        else { ++it; }
+    }
+    for (auto it = c.rescanTasks.begin(); it != c.rescanTasks.end();) {
+        it->second.erase(id);
+        if (it->second.empty()) { it = c.rescanTasks.erase(it); }
+        else { ++it; }
+    }
+    inflightNodes.Release(id);
+}
+
 void Worker::State::NoPath(Cursor& c, const ItemRef& item)
 {
     auto& sub = item->Sub();
+    const auto taskId = item->source.owner->taskId;
     std::lock_guard<std::mutex> guard(sub.progressLock);
     if (sub.registrationClosed) { return; }
-    if (sub.keepAlive || (item->rechecking && ++sub.retryTime >= limits.pathRetryLimit)) {
+    if (sub.keepAlive) {
         CloseTail(item->source, StatusCode::CONNECTION_ERROR);
         return;
     }
-    item->rechecking = true;
-    if (c.curTask) { c.curTask->errorNodeIds.push_back(sub.nodeId); }
+    if (auto node = inflightNodes.Get(sub.nodeId)) {
+        std::lock_guard<std::mutex> lock(inflightNodes.admission);
+        if (node->active && node->wqeNum.load() != 0) {
+            // Retain the Node, even if all pending WQEs came from a prior
+            // Task. Start the error clock only after the last one settles.
+            node->retained = true;
+            c.rescanTasks[taskId].insert(sub.nodeId);
+            return;
+        }
+    }
+    ClearRescan(c, taskId, sub.nodeId);
+    const auto now = Clock::now();
+    auto& error = c.errorTasks.try_emplace(taskId, now).first->second;
+    error.errorNodes.insert(sub.nodeId);
+    error.pressured.erase(sub.nodeId);
+    error.UpdateClock(now);
+    sub.deferredError = true;
+    if (now - error.timestamp - error.excluded <= limits.ioSendTimeout) { return; }
+
+    // ErrorTask expiry fails the entire child, including any prefix already
+    // backfilled. Keep registered slices alive until their writers stop.
+    auto& result = item->source.owner->result;
+    for (auto index : sub.originalIndices) {
+        result.entryStatus[index] = {StatusCode::TIMEOUT, {}};
+        if (result.queryResult) {
+            result.queryResult->exists[index] = 0;
+            auto& sizes = result.queryResult->valueSizes;
+            if (index < sizes.size()) { sizes[index] = 0; }
+        }
+    }
+    item->errorExpired = true;
+    sub.cursor = sub.originalIndices.size();
+    sub.registrationClosed = true;
+    sub.deferredError = false;
+    RemoveError(c, taskId, sub.nodeId);
 }
 
 // One Worker consumes this queue. Do not hold the queue or progress locks
@@ -267,7 +465,7 @@ bool Worker::State::PrepareSlices(NodeQueue& q, const ItemRef& head, const Batch
     if (draft.batch.request.probe) {
         std::lock_guard<std::mutex> guard(head->Sub().progressLock);
         auto& sub = head->Sub();
-        if (sub.registrationClosed || Clock::now() >= sub.deadline) { return false; }
+        if (sub.registrationClosed) { return false; }
         draft.sources.push_back(head);
         sub.probeCompletion = draft.context;
         head->probeState = SliceState::Reserved;
@@ -289,8 +487,7 @@ bool Worker::State::PrepareSlices(NodeQueue& q, const ItemRef& head, const Batch
             continue;
         }
         if (sub.keepAlive || owner.request.command != task.request.command ||
-            owner.request.options.queryMode != task.request.options.queryMode ||
-            Clock::now() >= sub.deadline) {
+            owner.request.options.queryMode != task.request.options.queryMode) {
             break;
         }
         const auto start = draft.staging.size();
@@ -342,8 +539,6 @@ void Worker::State::ApplySubmission(Cursor& c, Draft& draft, const SubmitResult&
         if (grouped) {
             reserved.state = SliceState::Grouped;
             sub.cursor += reserved.slice.count;
-            sub.retryTime = 0;
-            item->rechecking = false;
             sub.registrationClosed = sub.cursor == sub.originalIndices.size();
         } else {
             // The cursor still points at the first unaccepted IO.
@@ -372,30 +567,19 @@ void Worker::State::ApplySubmission(Cursor& c, Draft& draft, const SubmitResult&
 
 void Worker::State::ApplyFlush(Cursor& c, const FlushReport& report)
 {
-    if (report.state != FlushState::HandedOff && report.state != FlushState::Reverted) { return; }
+    if (report.state != FlushState::HandedOff) { return; }
     for (const auto& batch : report.affected) {
         auto group = c.grouped.find(batch.get());
         if (group == c.grouped.end()) { continue; }
-        if (report.state == FlushState::Reverted) {
-            // The pipeline withdrew every reservation. No provider call, no WR
-            // result and no additional credits to release. Never re-read the IO.
-            const auto code = report.status.ok() ? StatusCode::IO_ERROR : report.status.code;
-            for (auto& result : batch->results) { result.code = code; }
-            batch->commandStatus = code;
-            batch->writersStopped.store(true, std::memory_order_release);
-            batch->completed.store(true, std::memory_order_release);
-        }
-        const auto terminal = report.state == FlushState::Reverted ? SliceState::Reverted
-                                                                    : SliceState::HandedOff;
         for (const auto& item : group->second) {
             auto& sub = item->Sub();
             std::lock_guard<std::mutex> guard(sub.progressLock);
             if (sub.keepAlive) {
-                item->probeState = terminal;
+                item->probeState = SliceState::HandedOff;
             } else {
                 for (auto& pendingSlice : sub.batchSlices) {
                     if (pendingSlice.slice.batch == batch) {
-                        pendingSlice.state = terminal;
+                        pendingSlice.state = SliceState::HandedOff;
                         break;
                     }
                 }
@@ -405,7 +589,7 @@ void Worker::State::ApplyFlush(Cursor& c, const FlushReport& report)
     }
 }
 
-bool Worker::State::Visit(Cursor& c, NodeQueue& q)
+bool Worker::State::Visit(Cursor& c, NodeQueue& q, bool blockingAcquire)
 {
     ItemRef head;
     {
@@ -414,11 +598,62 @@ bool Worker::State::Visit(Cursor& c, NodeQueue& q)
     }
     if (!head) { return false; }
     auto& sub = head->Sub();
-    if (!sub.keepAlive && (!c.curTask || head->source.owner != c.curTask->task)) { return false; }
+    const auto task = head->source.owner->taskId;
+    auto error = c.errorTasks.find(task);
+    const bool deferred = error != c.errorTasks.end() && error->second.errorNodes.count(q.node);
+    auto retry = c.rescanTasks.find(task);
+    const bool rescan = retry != c.rescanTasks.end() && retry->second.count(q.node);
+    if (!sub.keepAlive && head->source.owner != c.curTask && !deferred && !rescan) { return false; }
     const PathRequest request{q.node, sub.keepAlive ? Command::KeepAlive :
                               head->source.owner->request.command, sub.keepAlive};
+    auto available = c.pipeline->HasAvailableConnection(request);
+    if (available == Availability::NoPath || available == Availability::StaleProbe) {
+        NoPath(c, head);
+        // No new credit is requested on an unavailable path.
+        auto pending = c.rescanTasks.find(task);
+        if (pending == c.rescanTasks.end() || !pending->second.count(q.node)) {
+            inflightNodes.Release(q.node);
+        }
+        return false;
+    }
+    // A recovered path can still be blocked by QP or instance Node limits.
+    // Keep it reachable after FIFO retirement without charging that pressure
+    // to an otherwise idle ErrorTask clock.
+    if (available != Availability::Ready || !inflightNodes.Allocate(q, blockingAcquire)) {
+        if (available == Availability::Ready && !q.deleting && !c.blocked) { c.blocked = &q; }
+        if (deferred && (available == Availability::Ready || available == Availability::NoCredit)) {
+            error->second.pressured.insert(q.node);
+            error->second.UpdateClock(Clock::now());
+        }
+        return false;
+    }
+    const bool progress = Pack(c, q, head, request);
+    bool retain;
+    {
+        std::lock_guard<std::mutex> guard(sub.progressLock);
+        retain = !sub.registrationClosed && !sub.deferredError && !q.deleting;
+    }
+    if (retain) {
+        c.rescanTasks[task].insert(q.node);
+    } else {
+        ClearRescan(c, task, q.node);
+        inflightNodes.Release(q.node);
+    }
+    return progress;
+}
+
+bool Worker::State::Pack(Cursor& c, NodeQueue& q, const ItemRef& head, const PathRequest& request)
+{
+    auto& sub = head->Sub();
+    auto recovered = [&] {
+        if (c.errorTasks.empty()) { return; }
+        RemoveError(c, head->source.owner->taskId, q.node);
+        std::lock_guard<std::mutex> guard(sub.progressLock);
+        sub.deferredError = false;
+    };
     auto limit = c.pipeline->GetBatchLimit(request);
     if (limit.error || limit.availability == Availability::StaleProbe) {
+        recovered();
         std::lock_guard<std::mutex> guard(sub.progressLock);
         if (!sub.registrationClosed) {
             CloseTail(head->source, limit.error ? limit.error->code : StatusCode::CONNECTION_ERROR);
@@ -430,7 +665,7 @@ bool Worker::State::Visit(Cursor& c, NodeQueue& q)
         return false;
     }
     if (limit.availability != Availability::Ready || !limit.limit) {
-        head->rechecking = false;
+        recovered();
         return false;
     }
     Draft draft;
@@ -457,7 +692,9 @@ bool Worker::State::Visit(Cursor& c, NodeQueue& q)
         return false;
     }
     auto result = c.pipeline->SubmitBatch(draft.batch, draft.context);
-    if (result.state != SubmitState::NoPath) { head->rechecking = false; }
+    // A route that repeatedly disappears at the final CM recheck has not
+    // recovered. Preserve the first ErrorTask timestamp across these drafts.
+    if (result.state != SubmitState::NoPath) { recovered(); }
     ApplySubmission(c, draft, result);
     return result.state == SubmitState::Grouped || result.state == SubmitState::SkipProbe;
 }
@@ -468,54 +705,79 @@ void Worker::State::FinishRound(Cursor& c, bool canContinuePacking)
     ApplyFlush(c, c.pipeline->Flush(FlushReason::NoPackableIoAfterRound));
 }
 
+bool Worker::State::Rescan(Cursor& c)
+{
+    // Only revisit nodes with a reservation. Do not consume unrelated new
+    // tasks after the rescan has drained the eligible head.
+    bool progress = false;
+    for (const auto& q : c.subTaskQueueList) {
+        while (!stopping && !q->deleting) {
+            const bool pending = std::any_of(c.rescanTasks.begin(), c.rescanTasks.end(),
+                [&](const auto& pair) { return pair.second.count(q->node); });
+            if (!pending || !Visit(c, *q)) { break; }
+            progress = true;
+        }
+    }
+    return progress;
+}
+
 void Worker::State::WorkerLooper(WorkerId id)
 {
     auto& c = workers[id];
     std::shared_ptr<const Cursor::QueueList> observed;
     while (!stopping.load()) {
         TaskRef head = scheduler->FrontSendTask();
-        if (!head) {
-            c.curTask.reset();
-        } else if (!c.curTask || c.curTask->task != head) {
-            c.curTask.emplace();
-            c.curTask->task = head;
-        }
+        const bool newTask = c.curTask != head;
+        c.curTask = head;
         auto& round = c.subTaskQueueList;
         auto published = std::atomic_load_explicit(&c.assigned, std::memory_order_acquire);
-        if (published != observed) {
+        if (published != observed || newTask) {
+            for (const auto& q : round) {
+                if (q->deleting) { DropQueue(c, q->node); }
+            }
             observed = std::move(published);
-            round = *observed;
+            if (observed) { round = *observed; }
             std::shuffle(round.begin(), round.end(), c.random);
         }
-        if (!round.empty()) {
-            const auto first = std::uniform_int_distribution<std::size_t>(0, round.size() - 1)(c.random);
-            std::rotate(round.begin(), round.begin() + first, round.end());
-            if (c.curTask) {
-                auto& errors = c.curTask->errorNodeIds;
-                if (!errors.empty()) {
-                    std::stable_partition(round.begin(), round.end(), [&](const auto& q) {
-                        return std::find(errors.begin(), errors.end(), q->node) != errors.end();
-                    });
-                    errors.clear();
-                }
-                c.curTask->headNodeId = round.front()->node;
-            }
+        if (!c.errorTasks.empty()) {
+            std::stable_partition(round.begin(), round.end(), [&](const auto& q) {
+                return std::any_of(c.errorTasks.begin(), c.errorTasks.end(),
+                    [&](const auto& pair) { return pair.second.errorNodes.count(q->node); });
+            });
         }
+        if (!round.empty()) { c.headNodeId = round.front()->node; }
+        c.blocked = nullptr;
         bool progress = false;
         for (auto& q : round) {
             if (stopping.load()) { break; }
+            c.tailNodeId = q->node;
             progress |= Visit(c, *q);
+        }
+        if (!stopping && c.blocked && !c.rescanTasks.empty()) {
+            progress |= Rescan(c);
+            auto blocked = c.blocked;
+            c.blocked = nullptr;
+            progress |= Visit(c, *blocked);
         }
         if (head && head->dispatchClosed && scheduler->TryRetireHead(head)) {
             c.curTask.reset();
             progress = true;
         }
-        if (c.curTask) { c.curTask->needReScan = progress; }
         FinishRound(c, progress);
+        if (!progress && !stopping && c.blocked && c.rescanTasks.empty() &&
+            c.errorTasks.empty() && c.grouped.empty()) {
+            // Parking before a full idle round could deadlock against a WQE
+            // still in this Worker's own partial group.
+            progress = Visit(c, *c.blocked, true);
+        }
         if (!progress) { Pause(); }
     }
-    // No more input is admitted. Nonempty groups still require a flush report.
-    FinishRound(c, false);
+    for (const auto& q : c.subTaskQueueList) { DropQueue(c, q->node); }
+    // A pending seal retains ownership. Never fabricate a local completion.
+    while (!c.grouped.empty()) {
+        FinishRound(c, false);
+        if (!c.grouped.empty()) { Pause(); }
+    }
 }
 
 void Worker::State::Backfill(SubTaskRef source, const BatchSlice& slice)
@@ -547,54 +809,9 @@ void Worker::State::Backfill(SubTaskRef source, const BatchSlice& slice)
     }
 }
 
-void Worker::State::Expire(Item& item, std::vector<BatchRef>& notify)
-{
-    auto& sub = item.Sub();
-    // A draft in SubmitBatch has not yet established whether an IO was sent.
-    // Wait for the call to resolve before reporting or closing the cursor.
-    bool incomplete = !sub.registrationClosed;
-    for (const auto& pending : sub.batchSlices) {
-        if (pending.state == SliceState::Reserved) { return; }
-        incomplete |= !pending.slice.batch->completed.load(std::memory_order_acquire);
-    }
-    if (sub.probeCompletion) {
-        if (item.probeState == SliceState::Reserved) { return; }
-        incomplete |= !sub.probeCompletion->completed.load(std::memory_order_acquire);
-    }
-    if (!incomplete) { return; }
-    auto report = [&](const BatchRef& batch) {
-        if (std::none_of(item.reported.begin(), item.reported.end(),
-                         [&](const BatchRef& prior) { return batch->SameTimeoutTarget(*prior); })) {
-            item.reported.push_back(batch);
-            notify.push_back(batch);
-        }
-    };
-    for (const auto& pending : sub.batchSlices) {
-        const auto& slice = pending.slice;
-        if (slice.batch->completed.load(std::memory_order_acquire)) {
-            if (!sub.timedOut) { Backfill(item.source, slice); }
-        } else {
-            if (!sub.timedOut) {
-                for (std::size_t i = 0; i < slice.count; ++i) {
-                    auto idx = sub.originalIndices[slice.subTaskStart + i];
-                    item.source.owner->result.entryStatus[idx] = Status{StatusCode::TIMEOUT, {}};
-                }
-            }
-            if (pending.state == SliceState::HandedOff) { report(slice.batch); }
-        }
-    }
-    if (sub.probeCompletion && item.probeState == SliceState::HandedOff &&
-        !sub.probeCompletion->completed.load(std::memory_order_acquire)) {
-        report(sub.probeCompletion);
-    }
-    sub.timedOut = true;
-    CloseTail(item.source, StatusCode::TIMEOUT);
-}
-
 bool Worker::State::Collect(Item& item)
 {
     auto& sub = item.Sub();
-    std::vector<BatchRef> notify;
     bool done = false;
     {
         std::lock_guard<std::mutex> lock(sub.progressLock);
@@ -604,7 +821,7 @@ bool Worker::State::Collect(Item& item)
         };
         auto& waiting = item.waitingForWriters;
         waiting.erase(std::remove_if(waiting.begin(), waiting.end(), stopped), waiting.end());
-        if ((item.probeState == SliceState::HandedOff || item.probeState == SliceState::Reverted) &&
+        if (item.probeState == SliceState::HandedOff &&
             sub.probeCompletion->completed.load() &&
             stopped(sub.probeCompletion)) {
             sub.probeCompletion.reset();
@@ -612,14 +829,13 @@ bool Worker::State::Collect(Item& item)
         }
         auto& slices = sub.batchSlices;
         slices.erase(std::remove_if(slices.begin(), slices.end(), [&](const PendingSlice& pending) {
-            if ((pending.state != SliceState::HandedOff && pending.state != SliceState::Reverted) ||
+            if (pending.state != SliceState::HandedOff ||
                 !pending.slice.batch->completed.load(std::memory_order_acquire)) { return false; }
             if (!stopped(pending.slice.batch)) { waiting.push_back(pending.slice.batch); }
-            if (!sub.timedOut) { Backfill(item.source, pending.slice); }
+            if (!item.errorExpired) { Backfill(item.source, pending.slice); }
             return true;
         }), slices.end());
 
-        if (Clock::now() >= sub.deadline) { Expire(item, notify); }
         if (!sub.registrationClosed && (stopping || !queue || queue->deleting)) {
             const bool reserved = item.probeState == SliceState::Reserved ||
                 std::any_of(slices.begin(), slices.end(), [](const PendingSlice& s) {
@@ -633,7 +849,6 @@ bool Worker::State::Collect(Item& item)
         if (done) { sub.completionNotified = true; }
     }
     // No callback under queue, registry or progress locks.
-    for (const auto& batch : notify) { scheduler->DisconnectTimedOut(batch); }
     if (done && !sub.keepAlive) { scheduler->CompleteSubTask(item.source); }
     return done;
 }
