@@ -12,7 +12,13 @@ struct LabControls {
     static Status InjectEvent(NpuProvider&, QpEvent);
 
     std::atomic<std::uint32_t> delayMs{0};
-    std::atomic<bool> pauseSender{false};
+    std::atomic<bool> pauseSender{false}, pauseKernel{false};
+    // One-based command index. Hold the remote response after SQ posting, not the sender.
+    std::atomic<std::size_t> holdResponseAt{0}, failCQEAt{0};
+    std::atomic<std::size_t> heldResponses{0}, qpErrorRequests{0}, flushed{0};
+    std::atomic<std::size_t> localCQEs{0}, errorCQEs{0}, sqOutstanding{0}, sqReclaimed{0};
+    std::atomic<std::size_t> postErrors{0}, npuCQPolls{0};
+    std::atomic<std::size_t> kernelLaunches{0}, kernelExits{0}, pendingEvents{0}, tailRefreshes{0};
     std::atomic<std::size_t> failAsyncAt{0}, senderPaused{0};
     std::atomic<std::size_t> failConnect{0}, failNic{0}, failPostAt{0}, busyAt{0}, failH2DAt{0};
     std::atomic<bool> reverseReplies{false}, duplicate{false};
@@ -36,6 +42,7 @@ public:
     Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) override;
     Status DeleteConnection(ConnectionId) override;
     Status PollQPEvent(QpEvent&) override;
+    Status RequestQPError(PathId) override;
     Status CheckWritersStopped(WRGroupId) const override;
     Status Malloc(std::size_t, MemType, MemAddr&) override;
     Status Free(MemType, MemAddr&) override;
@@ -53,9 +60,12 @@ protected:
     std::unique_ptr<State> state_;
     // Only called by the sender owning this worker. A null image means confirmed failure.
     virtual const SGEGroup* Stage(const SealedGroup&, RingBuffer&) = 0;
-    virtual void ReleaseRead(const SealedGroup&, RingBuffer&) = 0;
+    virtual void ReleaseRead(const SealedGroup&, RingBuffer&, bool consumed) = 0;
 private:
+    void DrainErrors();
     void Sender(std::size_t);
-    void Consume(const SealedGroup&, std::size_t sender);
+    void CQELooper(WorkerId);
+    void Kernel(std::size_t core);
+    void Consume(const SealedGroup&, std::size_t sender, const SGEGroup* image);
 };
 }  // namespace kv::v21

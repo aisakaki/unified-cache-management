@@ -49,14 +49,19 @@ Status LabProvider::Start(const BufferLayout& layout)
     std::unique_lock<std::mutex> lock(s.mutex);
     if (!s.initialized || s.running) return Bad("invalid start");
     if (layout.rings.size() != s.limits.sendCores * s.limits.workersPerCore ||
-        !layout.groupCount || !layout.wrGroupCount || !layout.shareAddr.hostAddr ||
+        !layout.groupCount || !layout.wrGroupCount || layout.responseOffset != 4096 ||
+        !layout.shareAddr.hostAddr ||
         !layout.mirrorAddr.hostAddr || !layout.mirrorAddr.deviceAddr) return Bad("buffer layout");
     for (std::size_t i=0; i<layout.rings.size(); ++i) {
         if (!layout.rings[i].host || layout.rings[i].worker != i) return Bad("ring mapping");
     }
     s.layout = layout;
     s.writing.assign(layout.wrGroupCount,0);
-    s.queues.resize(s.limits.sendCores);
+    s.queues.assign(s.limits.sendCores, {});
+    s.staged.assign(s.limits.sendCores, {});
+    s.completions.assign(layout.rings.size(), {});
+    s.pending = s.generation = s.activeCores = 0;
+    s.copiesDone = s.postingDone = false;
     for (auto& q : s.queues) q.slots.resize(layout.groupCount);
     s.device.clear();
     s.device.resize(layout.rings.size());
@@ -69,6 +74,14 @@ Status LabProvider::Start(const BufferLayout& layout)
     s.running = true;
     s.stop = false;
     try {
+        s.errorDrainer = std::thread(&LabProvider::DrainErrors, this);
+        if (s.backend == Backend::CpuRoce) {
+            for (WorkerId i=0; i<layout.rings.size(); ++i)
+                s.pollers.emplace_back(&LabProvider::CQELooper, this, i);
+        } else {
+            for (std::size_t i=0; i<s.queues.size(); ++i)
+                s.cores.emplace_back(&LabProvider::Kernel, this, i);
+        }
         for (std::size_t i=0; i<s.queues.size(); ++i) s.senders.emplace_back(&LabProvider::Sender,this,i);
     } catch (...) {
         lock.unlock();
@@ -89,7 +102,28 @@ Status LabProvider::Quiesce()
     s.work.notify_all();
     for (auto& thread : s.senders) if (thread.joinable()) thread.join();
     s.senders.clear();
+    {
+        Lock lock(s.mutex);
+        s.copiesDone = true;
+    }
+    s.work.notify_all();
+    for (auto& thread : s.cores) if (thread.joinable()) thread.join();
+    s.cores.clear();
+    {
+        Lock lock(s.mutex);
+        s.postingDone = true;
+    }
+    s.work.notify_all();
+    for (auto& thread : s.pollers) if (thread.joinable()) thread.join();
+    s.pollers.clear();
+    if (s.errorDrainer.joinable()) s.errorDrainer.join();
     Lock lock(s.mutex);
+    for (auto& link : s.links) {
+        for (auto& qp : link.second.local) {
+            s.Reclaim(qp.outstanding);
+            qp.outstanding = 0;
+        }
+    }
     // Only in the host model: all sender threads are joined. Even a group whose
     // enqueue failed has no readers now. Do not infer this from a device timeout.
     if (s.running) for (auto& ring : s.layout.rings)
@@ -138,9 +172,9 @@ Status LabProvider::CreateConnection(const ConnectionSpec& spec, NegotiatedPath&
         path.maxIo[c] = c == Command::KeepAlive ? 1 : codec::kMaxItems;
     for (std::size_t i=0; i<s.config.dataQps; ++i)
         path.qps.push_back({static_cast<QpId>(i),false,s.config.maxInflightIo});
-    if (spec.target == Target::M900)
+    if (spec.target == Target::M900 && s.config.adminQp)
         path.qps.push_back({static_cast<QpId>(path.qps.size()),true,s.config.maxInflightIo});
-    s.links.emplace(spec.id, State::Link{spec.node,path,{}});
+    s.links.emplace(spec.id, State::Link{spec.node,path,std::vector<State::LocalQP>(path.qps.size())});
     result = std::move(path);
     s.controls->lastCreated = spec.id;
     ++s.controls->connections;
@@ -150,9 +184,31 @@ Status LabProvider::DeleteConnection(ConnectionId id)
 {
     auto& s = *state_;
     Lock lock(s.mutex);
-    if (!s.links.erase(id)) return Status::Error(Code::NOT_FOUND,"connection");
+    const auto it = s.links.find(id);
+    if (it == s.links.end()) return Status::Error(Code::NOT_FOUND,"connection");
+    if (it->second.sendRefs || std::any_of(it->second.local.begin(),it->second.local.end(),
+            [](const auto& qp) { return qp.requested && !qp.error; }))
+        return Status::Error(Code::RESOURCE_BUSY, "connection still in use");
+    for (const auto& qp : it->second.local) s.Reclaim(qp.outstanding);
+    s.links.erase(it);
     --s.controls->connections;
     ++s.controls->disconnects;
+    return Status::OK();
+}
+Status LabProvider::RequestQPError(PathId path)
+{
+    auto& s = *state_;
+    Lock lock(s.mutex);
+    if (!s.running || s.stop) return Offline();
+    auto link = s.links.find(path.connId);
+    if (link == s.links.end() || path.qpId >= link->second.local.size())
+        return Status::Error(Code::NOT_FOUND, "QP");
+    auto& qp = link->second.local[path.qpId];
+    if (qp.requested) return Status::OK();
+    s.errorRequests.push_back(path);
+    qp.requested = true;
+    ++s.controls->qpErrorRequests;
+    s.work.notify_all();
     return Status::OK();
 }
 Status LabProvider::InjectEvent(QpEvent event)
@@ -221,7 +277,7 @@ Status LabProvider::RegisterRegions(Range<const MemoryRegion> input, std::vector
                                     std::vector<RegistrationOutcome>& details)
 {
     auto& s = *state_;
-    Lock lock(s.mutex);
+    std::scoped_lock lock(s.mutex, s.diskMutex);
     if (!s.initialized || s.stop) return Offline();
     out.clear();
     details.clear();
@@ -257,7 +313,7 @@ Status LabProvider::RegisterRegions(Range<const MemoryRegion> input, std::vector
 Status LabProvider::UnregisterRegions(Range<const RegisteredMemory> input, std::vector<RegistrationOutcome>& details)
 {
     auto& s = *state_;
-    Lock lock(s.mutex);
+    std::scoped_lock lock(s.mutex, s.diskMutex);
     std::set<MRHandle> seen;
     details.clear();
     if (!input.data || !input.size) return Bad("empty unregistration");
@@ -278,7 +334,7 @@ Status LabProvider::UnregisterRegions(Range<const RegisteredMemory> input, std::
 Status LabProvider::ResolveMemory(const SelectedPath& path, Range<const Buffer> input, Range<MrUse> out) const
 {
     auto& s = *state_;
-    Lock lock(s.mutex);
+    std::scoped_lock lock(s.mutex, s.diskMutex);
     auto it = s.links.find(path.id.connId);
     if (it == s.links.end() || path.nic != it->second.path.nic ||
         path.protectionDomain != it->second.path.protectionDomain)
