@@ -36,7 +36,7 @@ struct QpState {
     ChannelState channel;
     std::size_t availableIo;
     std::size_t inflightIo;
-    TimePoint lastIoTime;
+    TimePoint lastSendTime;
 };
 struct Probe {
     NodeId node;
@@ -79,6 +79,11 @@ struct QpDebit {
 class PathControl {
 public:
     virtual ~PathControl() = default;
+    virtual Status GetNodeId(ConnectionId, NodeId&) const = 0;
+    virtual Availability HasAvailableConnection(const PathRequest&) const = 0;
+    virtual Status GetQPState(PathId, QpState&) const = 0;
+    virtual Status UpdateQPState(PathId, ChannelState) = 0;
+    virtual void RecordSend(PathId, TimePoint) noexcept = 0;
     virtual Availability SelectConnection(const PathRequest&, ConnectionChoice&) = 0;
     virtual Availability SelectQP(const ConnectionChoice&, std::size_t batchIo, SelectedPath&) = 0;
     virtual Availability SelectAdminQP(const ConnectionChoice&, SelectedPath&) = 0;

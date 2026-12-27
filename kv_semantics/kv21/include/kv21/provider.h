@@ -23,9 +23,9 @@ struct RingBuffer {
 struct BufferLayout {
     MemAddr mirrorAddr;
     MemAddr shareAddr;
-    std::size_t groupCount;  // ceil(maxInflightWqe / 1024), no extra group.
+    std::size_t groupCount;  // ceil(maxInflightWqe / 1024) + workerCount.
     std::size_t wrGroupCount;  // 4 * groupCount.
-    std::size_t responseOffset;  // CPU: 1024. NPU: alignUp(workerCount * 128, 1024).
+    std::size_t responseOffset;  // Both backends reserve 4 KiB for Host rings.
     std::vector<RingBuffer> rings;
 };
 struct RegistrationOutcome {
@@ -60,6 +60,8 @@ public:
     virtual Status Quiesce() = 0;
     virtual Status Shutdown() = 0;
     virtual Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) = 0;
+    // Asynchronous request, coalesced per QP. Acceptance never retires a command.
+    virtual Status RequestQPError(PathId) = 0;
     virtual Status DeleteConnection(ConnectionId) = 0;
     // No event: IN_PROGRESS, no output. The watcher must be stoppable.
     virtual Status PollQPEvent(QpEvent&) = 0;

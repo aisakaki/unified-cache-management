@@ -21,9 +21,9 @@ struct BatchLimit {
 };
 enum class SubmitState { Unknown, Grouped, NoPath, NoCredit, SkipProbe, RolledBack };
 enum class FlushReason { GroupFull, NoPackableIoAfterRound, InstanceWqeExhausted };
-enum class FlushState { Unknown, Empty, HandedOff, Reverted };
+enum class FlushState { Unknown, Empty, HandedOff, Pending };
 // Return the affected contexts even when an implicit flush also covered previous batches.
-// A Reverted group never crossed AsyncSend. No second release after HandedOff.
+// Pending retains every admitted slot and debit for a later seal attempt.
 struct FlushReport {
     FlushState state{FlushState::Unknown};
     Status status;
@@ -39,9 +39,16 @@ struct SubmitResult {
     // Account for that earlier flush independently of the current command.
     FlushReport priorFlush{};
 };
+class NodeCredits {
+public:
+    virtual ~NodeCredits() = default;
+    virtual Status AddNodeWQE(NodeId, std::size_t) noexcept = 0;
+    virtual Status ReduceNodeWQE(NodeId, std::size_t) noexcept = 0;
+};
 class BatchSender {
 public:
     virtual ~BatchSender() = default;
+    virtual Availability HasAvailableConnection(const PathRequest&) const = 0;
     virtual BatchLimit GetBatchLimit(const PathRequest&) = 0;
     // The last successful query is private to this WorkerLooper. Submit consumes
     // it once, including on failure. Cancel when drafting lost its queue head.
@@ -81,12 +88,14 @@ struct CommandRecord {
     Command command;
     BatchRef batch;  // Probe uses the command terminal only, without business slices.
     std::optional<Probe> probe;
+    bool errorRequested{};  // Sole scanner, retained until a real terminal response.
 };
 struct ResponseView {
     WRGroupId id;
     std::size_t slotNum;
     std::size_t rspNum;
     const WRGroup* image;
+    TimePoint sendTime{};
     const std::byte* responseBitmap;  // 128 bytes, processed slots only.
 };
 // Completion owns the host table. Pipeline can bind and undo unpublished
@@ -94,8 +103,10 @@ struct ResponseView {
 class ResponseSlots {
 public:
     virtual ~ResponseSlots() = default;
-    virtual Status Associate(SlotKey, CommandRecord&&) = 0;  // Consume only on success.
-    virtual CommandRecord Withdraw(SlotKey) = 0;  // Once, before seal. Invalid => empty debit.
+    // Borrow the empty debit field until admission. Once CM fills it, only
+    // completion may detach this command or release any of its credits.
+    virtual Status Associate(SlotKey, CommandRecord&&, QpDebit*& draft) = 0;
+    virtual CommandRecord WithdrawDraft(SlotKey) = 0;  // Only before a successful QP debit.
 };
 class Buffers {
 public:
@@ -107,6 +118,8 @@ public:
     virtual void MarkProcessed(SlotKey) = 0;  // Called by the sole group scanner.
     virtual const BufferLayout& Layout() const = 0;
     virtual Status AllocateSGEGroup(WorkerId, OpenGroup&) = 0;
+    // Requests that cannot fit even after all published commands complete
+    // are invalid: this producer cannot seal its own group while blocked.
     // BM polls for the entire contiguous prefix. On IN_PROGRESS with zero
     // allocated and exhaustedWqe, Pipeline flushes first and continues the same
     // submission on a fresh group. No re-selection, re-debit or Worker retry.
@@ -114,7 +127,7 @@ public:
     virtual Status PayloadLimit(Command, std::size_t mtuBytes, std::size_t& ioCount) const = 0;
     virtual Status Encode(const SubBatch&, const CommandMeta&, Range<const MrUse>,
                           const Reservation&) = 0;
-    // Undo only the unpublished tail of the current group, including its WQEs.
+    // Undo only the unadmitted draft at the tail of the current group, including its WQEs.
     virtual void Rollback(OpenGroup&, Range<const Reservation>) noexcept = 0;
     // Failure leaves tail unchanged. Success publishes tail. No new fallible work
     // between successful seal and AsyncSend; post-publication undo is undefined.

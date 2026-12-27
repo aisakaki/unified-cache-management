@@ -42,17 +42,6 @@ struct SubBatchContext {
     StatusCode commandStatus{StatusCode::IN_PROGRESS};  // Also used by directed probes.
     std::atomic<bool> completed{false};  // WriteRspLooper release, CompletionLooper acquire.
 
-    // The existing timeout bridge deduplicates reports per connection. Scheduling
-    // never observes a route, and retaining a result must not pin its connection.
-    bool SameTimeoutTarget(const SubBatchContext& other) const noexcept
-    {
-        return this == &other || (timeoutPath && other.timeoutPath &&
-                                 timeoutPath->connId == other.timeoutPath->connId);
-    }
-private:
-    friend class SendPipeline;
-    friend class Instance;
-    std::optional<PathId> timeoutPath;  // Written before handoff. Not a selection token.
 };
 using BatchRef = std::shared_ptr<SubBatchContext>;
 struct BatchSlice {
@@ -61,7 +50,7 @@ struct BatchSlice {
     std::size_t subTaskStart;
     std::size_t count;
 };
-enum class SliceState { Reserved, Grouped, HandedOff, Reverted };
+enum class SliceState { Reserved, Grouped, HandedOff };
 struct PendingSlice {
     BatchSlice slice;
     SliceState state;
@@ -69,16 +58,13 @@ struct PendingSlice {
 struct SubTask {
     NodeId nodeId;
     std::vector<std::size_t> originalIndices;
-    // Starts on transport enqueue, including queue time. Expiry requires disconnect
-    // for affected paths. Neither expiry nor disconnection proves DMA has stopped.
-    TimePoint deadline;
     std::optional<Probe> keepAlive;
     BatchRef probeCompletion;  // No business slice or user-visible TaskId.
     std::mutex progressLock;  // Worker and CompletionLooper; no callbacks under this lock.
     std::size_t cursor{};
-    std::size_t retryTime{};
+    bool enqueued{};
     std::vector<PendingSlice> batchSlices;
-    bool timedOut{};
+    bool deferredError{};
     bool registrationClosed{};
     bool completionNotified{};
 };
@@ -118,7 +104,6 @@ public:
     // Conditional removal only after ALL workers are done with this head and dispatch is closed.
     virtual bool TryRetireHead(const TaskRef&) = 0;
     virtual void CompleteSubTask(SubTaskRef) = 0;
-    virtual Status DisconnectTimedOut(const BatchRef&) = 0;
 };
 
 }  // namespace kv::v21

@@ -18,7 +18,7 @@ using WRGroupId = std::uint32_t;
 using SlotId = std::uint16_t;
 using TimePoint = std::chrono::steady_clock::time_point;
 static_assert(kCacheKeySizeBytes == 16 && sizeof(BinaryKey) == 16,
-              "KVClient 2.1 requires its isolated 16-byte SDK");
+              "KVClient 2.2 requires its isolated 16-byte SDK");
 using ResolvedKey = BinaryKey;  // Same 16 bytes from CacheKey through routing and encoding.
 
 enum class Command { Exist, Load, Store, Delete, GetCustomInfo, KeepAlive };
@@ -40,8 +40,8 @@ struct IoLimits {
     std::size_t maxInflightWqe;
     Backend backend;
     std::int32_t numaNode;
-    std::chrono::milliseconds subTaskTimeout;
-    std::size_t pathRetryLimit;
+    std::chrono::milliseconds ioSendTimeout{1000};  // ErrorTask age only.
+    std::int32_t maxInflightNode{32};  // -1 disables the node limit.
     std::chrono::seconds busyDuration;
 };
 
@@ -55,6 +55,7 @@ struct ConnectionOptions {
     std::chrono::milliseconds keepAliveInterval;
     std::vector<std::chrono::seconds> reconnectDelays;
     std::size_t snapshotCapacity;
+    bool adminQp{true};  // M900 only. Preserve the existing laboratory fixture default.
 };
 
 // A view is borrowed only until the synchronous call returns.
