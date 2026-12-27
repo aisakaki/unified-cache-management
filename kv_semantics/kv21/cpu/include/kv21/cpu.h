@@ -20,6 +20,7 @@ public:
     Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) override;
     Status DeleteConnection(ConnectionId) override;
     Status PollQPEvent(QpEvent&) override;
+    Status RequestQPError(PathId) override;
     Status CheckWritersStopped(WRGroupId wrGroupId) const override;
     Status Malloc(std::size_t, MemType, MemAddr&) override;
     Status Free(MemType, MemAddr&) override;

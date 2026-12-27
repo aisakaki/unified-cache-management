@@ -18,6 +18,7 @@ Status CpuProvider::CreateConnection(const ConnectionSpec& spec, NegotiatedPath&
     return state_->CreateConnection(spec, out);
 }
 Status CpuProvider::DeleteConnection(ConnectionId id) { return state_->DeleteConnection(id); }
+Status CpuProvider::RequestQPError(PathId path) { return state_->RequestQPError(path); }
 Status CpuProvider::PollQPEvent(QpEvent& event) { return state_->PollQPEvent(event); }
 Status CpuProvider::CheckWritersStopped(WRGroupId id) const { return state_->CheckWritersStopped(id); }
 Status CpuProvider::Malloc(std::size_t bytes, MemType type, MemAddr& out)
@@ -61,7 +62,7 @@ const SGEGroup* CpuProvider::State::Stage(const SealedGroup& group, RingBuffer& 
     }
     return group.image;
 }
-void CpuProvider::State::ReleaseRead(const SealedGroup& group, RingBuffer& ring)
+void CpuProvider::State::ReleaseRead(const SealedGroup& group, RingBuffer& ring, bool)
 {
     codec::StorePosition(ring.host->head,group.id);
 }
