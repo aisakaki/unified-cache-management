@@ -20,6 +20,7 @@ Status NpuProvider::CreateConnection(const ConnectionSpec& spec, NegotiatedPath&
     return state_->CreateConnection(spec, out);
 }
 Status NpuProvider::DeleteConnection(ConnectionId id) { return state_->DeleteConnection(id); }
+Status NpuProvider::RequestQPError(PathId path) { return state_->RequestQPError(path); }
 Status NpuProvider::PollQPEvent(QpEvent& event) { return state_->PollQPEvent(event); }
 Status NpuProvider::CheckWritersStopped(WRGroupId id) const { return state_->CheckWritersStopped(id); }
 Status NpuProvider::Malloc(std::size_t bytes, MemType type, MemAddr& out)
@@ -58,8 +59,10 @@ const SGEGroup* NpuProvider::State::Stage(const SealedGroup& group, RingBuffer& 
     auto& device = state_->device[group.worker];
     auto& stats = *state_->controls;
     if (device.blocked) return nullptr;
-    const auto head = codec::LoadPosition(ring.device->head);
-    const auto next = head == ring.lastSGEGroupId ? ring.firstSGEGroupId : head + ring.stride;
+    // The copy stream may be ahead of the kernel. Only the preceding publication
+    // determines the next tail. Host ring ownership prevents overtaking head.
+    const auto tail = codec::LoadPosition(ring.device->tail);
+    const auto next = tail == ring.lastSGEGroupId ? ring.firstSGEGroupId : tail + ring.stride;
     const auto transfer = ++stats.h2d;
     if (stats.failH2DAt == transfer || next != group.id) {
         device.blocked = true;  // Fail closed until teardown. Never jump over the missing image.
@@ -74,9 +77,9 @@ const SGEGroup* NpuProvider::State::Stage(const SealedGroup& group, RingBuffer& 
     return codec::LoadPosition(ring.device->tail)==sourceId ? image : nullptr;
 }
 
-void NpuProvider::State::ReleaseRead(const SealedGroup& group, RingBuffer& ring)
+void NpuProvider::State::ReleaseRead(const SealedGroup& group, RingBuffer& ring, bool consumed)
 {
-    if (!state_->device[group.worker].blocked) {
+    if (consumed) {
         codec::StorePosition(ring.device->head,group.id);
         codec::StorePosition(ring.host->head,codec::LoadPosition(ring.device->head));
         ++state_->controls->headCopies;

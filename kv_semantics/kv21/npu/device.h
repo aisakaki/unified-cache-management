@@ -26,6 +26,7 @@ class AivSender {
 public:
     void Run(AivRing*, std::size_t count, const DeviceResources&);
 private:
+    // Refresh after ten empty polls. Exit after 1 ms idle across assigned rings.
     void RefreshTail(AivRing&);
     void PostGroup(const SGEGroup&, const DeviceResources&);
     void PollCQE(const DeviceResources&);
