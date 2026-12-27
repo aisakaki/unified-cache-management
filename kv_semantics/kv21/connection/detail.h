@@ -18,7 +18,7 @@ struct QPHandler {
     std::size_t capacity;
     std::size_t availableInflightIO;
     std::size_t unsignalWQENum;
-    TimePoint lastIoTime;
+    TimePoint lastSendTime;
 };
 
 class PathLifetime {
@@ -29,7 +29,6 @@ public:
     std::vector<QPHandler> qpHandlers;
     std::size_t nextDataQP{};
     bool connected{};
-    bool forceDisconnect{};
     // Provider events can arrive before CreateConnection returns its QP list.
     std::bitset<256> earlyFailures;
     bool NeedReconnect() const;
@@ -75,7 +74,8 @@ struct ConnectionManager::State {
     std::condition_variable wake;
     bool running{};
     bool probesEnabled{};
-    bool recoveryRequested{};
+    std::optional<PublishRound> pending;
+    std::thread publisher;
     std::thread recovery;
     std::thread watcher;
     std::thread keepAlive;
@@ -89,7 +89,9 @@ struct ConnectionManager::State {
     std::deque<ConnectionTask> reconnectionQueue;
 
     Status PlanUpdate(const SnapshotRef&, SnapshotDiff&, std::vector<Plan>&) const;
+    Availability ChooseConnection(const PathRequest&, ConnectionChoice*) const;
     void CheckPublication(PublishRound&, TimePoint);
+    void PublicationLoop();
     std::shared_ptr<PathLifetime> AddConnection(ConnectionSpec);
     void RunConnectionTask(ConnectionTask);
     void BuilderLoop();

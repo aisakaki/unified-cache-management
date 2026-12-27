@@ -38,11 +38,22 @@ struct ProviderDouble final : Provider {
     bool earlyFatal{};
     bool waitingForWatcher{};
     std::atomic<bool> eventProcessed{false};
+    bool holdExtraEndpoint{};
+    std::atomic<bool> creatingExtra{false};
 
     void FailQP(PathId path)
     {
         std::lock_guard<std::mutex> hold(lock);
         errors.push_back({path, 42});
+    }
+    Status RequestQPError(PathId path) override
+    {
+        std::lock_guard<std::mutex> hold(lock);
+        if (!live.count(path.connId)) {
+            return Status::Error(StatusCode::NOT_FOUND, "unknown connection");
+        }
+        errors.push_back({path, 42});
+        return Status::OK();
     }
     bool Alive(ConnectionId id)
     {
@@ -63,6 +74,11 @@ struct ProviderDouble final : Provider {
         path.mtuBytes = 4096;
         path.nic = 8;
         path.protectionDomain = 19;
+        if (holdExtraEndpoint && spec.destination.ip == "10.0.0.4") {
+            creatingExtra = true;
+            handshake.wait_for(hold, 3s, [&] { return !holdExtraEndpoint; });
+            creatingExtra = false;
+        }
         if (earlyFatal) {
             // Hold CreateConnection until the watcher has already polled again.
             // This forces event processing before CM can install the QP list.
@@ -192,9 +208,13 @@ bool Publication()
     d.offline = true;
     const auto start = Clock::now();
     REQUIRE(cm.NotifyViewUpdate(View(41)).ok());
+    REQUIRE(cm.GetSnapshot(kInvalidEpoch, current).ok() && current == old);
+    REQUIRE(cm.GetSnapshot(41, current).code == StatusCode::NOT_FOUND);
+    REQUIRE(Eventually([&] {
+        return cm.GetSnapshot(kInvalidEpoch, current).ok() && current->globalEpoch == 41;
+    }));
     const auto elapsed = Clock::now() - start;
-    REQUIRE(elapsed >= 950ms && elapsed < 2000ms);
-    REQUIRE(cm.GetSnapshot(kInvalidEpoch, current).ok() && current->globalEpoch == 41);
+    REQUIRE(elapsed >= 1s && elapsed < 2000ms);
     REQUIRE(!cm.GetSnapshot((1ULL << 32) + 41, current).ok());
     REQUIRE(cm.GetSnapshot(0, current).ok() && current == old);
     REQUIRE(cm.GetSnapshot(kInvalidEpoch, current).ok() && current->globalEpoch == 41);
@@ -295,6 +315,8 @@ bool Selection()
     REQUIRE(cm.Start(Config()).ok() && cm.NotifyViewUpdate(View(1)).ok());
     {
         ConnectionChoice data{}, control{};
+        REQUIRE(cm.HasAvailableConnection(load) == Availability::Ready);
+        REQUIRE(cm.HasAvailableConnection({77, Command::Load, std::nullopt}) == Availability::NoPath);
         REQUIRE(cm.SelectConnection(load, data) == Availability::Ready && !data.useAdmin);
         REQUIRE(cm.GetAvailableInflight(data.id, std::nullopt) == 14);
         REQUIRE(cm.SelectConnection(query, control) == Availability::Ready && control.useAdmin);
@@ -317,6 +339,8 @@ bool Selection()
         REQUIRE(cm.ConsumeQPInflight(load, a, 4, Clock::now(), first) == Availability::Ready);
         REQUIRE(cm.ConsumeQPInflight(load, b, 8, Clock::now(), second) == Availability::Ready);
         REQUIRE(cm.ConsumeQPInflight(load, a, 1, Clock::now(), denied) == Availability::NoCredit);
+        REQUIRE(cm.HasAvailableConnection(load) == Availability::NoCredit);
+        REQUIRE(cm.HasAvailableConnection(query) == Availability::Ready);
         REQUIRE(cm.SelectConnection(load, data) == Availability::NoCredit);
         REQUIRE(cm.SelectConnection(query, control) == Availability::Ready);
         REQUIRE(cm.SelectQP(data, 1, b) == Availability::NoCredit);
@@ -358,27 +382,51 @@ bool Failure()
     REQUIRE(Eventually([&] {
         return cm.GetQPState(a.id, state).ok() && state.channel == ChannelState::Draining;
     }));
-    REQUIRE(state.inflightIo == 2 && cm.GetAvailableInflight(old.id, a.id.qpId) == 0);
+    REQUIRE(state.inflightIo == 2 && state.availableIo == 0);
+    REQUIRE(cm.GetAvailableInflight(old.id, a.id.qpId) == 0);
     REQUIRE(cm.ConsumeQPInflight(load, a, 1, Clock::now(), denied) == Availability::NoPath);
     REQUIRE(cm.SelectQP(old, 4, b) == Availability::Ready && b.id.qpId == 1);
     cm.ReleaseQPInflight(std::move(debit));
     REQUIRE(cm.GetQPState(a.id, state).ok() && state.channel == ChannelState::Failed);
     REQUIRE(cm.ConsumeQPInflight(load, b, 1, Clock::now(), debit) == Availability::Ready);
-    REQUIRE(cm.DisconnectTimedOut(b.id).ok());
+    const auto previous = old.id;
+    const auto original = b.id;
+    NodeId node{};
+    REQUIRE(cm.GetNodeId(previous, node).ok() && node == 10);
+    // A response timeout stops just the original QP. A provider event is
+    // asynchronous and must neither return its IO nor kill an unrelated QP.
+    REQUIRE(cm.UpdateQPState(original, ChannelState::Draining).ok());
+    REQUIRE(d.RequestQPError(original).ok());
     REQUIRE(cm.ConsumeQPInflight(load, b, 1, Clock::now(), denied) == Availability::NoPath);
-    REQUIRE(Eventually([&] {
-        return cm.SelectConnection(load, next) == Availability::Ready && next.id != old.id;
-    }));
-    REQUIRE(!d.Alive(old.id) && d.Alive(next.id));
-    REQUIRE(cm.GetQPState(b.id, state).ok() && state.inflightIo == 1);
+    REQUIRE(cm.GetQPState(original, state).ok() && state.inflightIo == 1);
+    REQUIRE(state.channel == ChannelState::Draining && state.availableIo == 0);
+    REQUIRE(cm.HasAvailableConnection(load) == Availability::NoPath);
+    REQUIRE(cm.HasAvailableConnection(query) == Availability::Ready);
+    REQUIRE(d.Alive(previous));
+    // Drain the last active QP. Even after a full recovery scan the outstanding
+    // debit must pin the original connection and its node mapping.
+    REQUIRE(cm.UpdateQPState({previous, 2}, ChannelState::Draining).ok());
+    a = {};
+    b = {};
+    old = {};
+    std::this_thread::sleep_for(1100ms);
+    REQUIRE(cm.GetQPState(original, state).ok() && state.inflightIo == 1);
+    REQUIRE(cm.GetNodeId(previous, node).ok() && node == 10 && d.Alive(previous));
     cm.ReleaseQPInflight(std::move(debit));
-    REQUIRE(cm.GetQPState(b.id, state).ok() && state.inflightIo == 0);
+    REQUIRE(Eventually([&] {
+        return cm.SelectConnection(load, next) == Availability::Ready && next.id != previous;
+    }));
+    REQUIRE(!d.Alive(previous) && d.Alive(next.id));
+    REQUIRE(cm.GetNodeId(previous, node).code == StatusCode::NOT_FOUND);
+    REQUIRE(!d.RequestQPError(original).ok());
     REQUIRE(cm.GetAvailableInflight(next.id, std::nullopt) == 14);
     REQUIRE(cm.SelectQP(next, 4, a) == Availability::Ready);
     REQUIRE(cm.ConsumeQPInflight(load, a, 1, Clock::now(), debit) == Availability::Ready);
     REQUIRE(cm.NotifyViewUpdate(View(2, false)).ok());
     ConnectionChoice none{};
     REQUIRE(cm.SelectConnection(load, none) == Availability::NoPath && d.Alive(next.id));
+    REQUIRE(cm.GetNodeId(next.id, node).ok() && node == 10);
+    REQUIRE(cm.GetQPState(a.id, state).ok() && state.connection == ConnectionState::Deleting);
     REQUIRE(cm.ConsumeQPInflight(load, a, 1, Clock::now(), denied) == Availability::NoPath);
     cm.ReleaseQPInflight(std::move(debit));
     REQUIRE(d.Alive(next.id));
@@ -387,7 +435,9 @@ bool Failure()
     b = {};
     old = {};
     next = {};
-    REQUIRE(Eventually([&] { return !d.Alive(id); }));
+    REQUIRE(Eventually([&] {
+        return !d.Alive(id) && cm.GetNodeId(id, node).code == StatusCode::NOT_FOUND;
+    }));
     REQUIRE(cm.Stop().ok() && d.created == d.deleted);
     return true;
 }
@@ -408,7 +458,11 @@ bool Probes()
         REQUIRE(cm.SelectQP(data, 4, a) == Availability::Ready);
         REQUIRE(cm.SelectQP(data, 4, b) == Availability::Ready);
         QpDebit busy;
+        QpState state{};
+        REQUIRE(cm.GetQPState(a.id, state).ok());
+        const auto activated = state.lastSendTime;
         REQUIRE(cm.ConsumeQPInflight(load, a, 1, Clock::now(), busy) == Availability::Ready);
+        REQUIRE(cm.GetQPState(a.id, state).ok() && state.lastSendTime == activated);
         t.Clear();
         REQUIRE(Eventually([&] { return t.Contains(b.id); }));
         REQUIRE(!t.Contains(a.id));
@@ -417,18 +471,79 @@ bool Probes()
         QpDebit another, skipped;
         REQUIRE(cm.ConsumeQPInflight(load, b, 1, Clock::now(), another) == Availability::Ready);
         const PathRequest request{10, Command::KeepAlive, probe};
+        REQUIRE(cm.HasAvailableConnection(request) == Availability::StaleProbe);
         REQUIRE(cm.ConsumeQPInflight(request, original, 1, Clock::now(), skipped) == Availability::StaleProbe);
+        const auto sent = Clock::now();
+        cm.RecordSend(a.id, sent);
+        cm.RecordSend(b.id, sent);
+        cm.RecordSend(b.id, sent - 1ms);
         cm.ReleaseQPInflight(std::move(another));
         cm.ReleaseQPInflight(std::move(busy));
-        const auto later = Clock::now() + 200ms;
+        REQUIRE(cm.GetQPState(b.id, state).ok() && state.lastSendTime == sent);
+        const auto edge = sent + cfg.keepAliveInterval;
+        REQUIRE(cm.CheckProbe(probe, edge, original) == Availability::StaleProbe);
+        const auto later = edge + 1ms;
         REQUIRE(cm.CheckProbe(probe, later, original) == Availability::Ready);
         REQUIRE(cm.ConsumeQPInflight(request, original, 1, later, skipped) == Availability::Ready);
         REQUIRE(cm.CheckProbe(probe, later, original) == Availability::StaleProbe);
+        cm.RecordSend(b.id, later);
         cm.ReleaseQPInflight(std::move(skipped));
+        REQUIRE(cm.CheckProbe(probe, later, original) == Availability::StaleProbe);
         REQUIRE(cm.StopProbes().ok());
         REQUIRE(cm.CheckProbe(probe, later + 200ms, original) == Availability::StaleProbe);
     }
     REQUIRE(cm.Stop().ok() && d.created == d.deleted);
+    return true;
+}
+
+bool EndpointChanges()
+{
+    ProviderDouble d;
+    IngressDouble t;
+    ConnectionManager cm(d, t);
+    d.holdExtraEndpoint = true;
+    REQUIRE(cm.Start(Config()).ok() && cm.NotifyViewUpdate(View(1)).ok());
+    auto added = std::make_shared<Snapshot>(*View(2));
+    auto& endpoints = added->view.nodeViews.at(10).endpoints;
+    endpoints.emplace_back();
+    endpoints.back().ip = "10.0.0.4";
+    REQUIRE(cm.NotifyViewUpdate(added).ok());
+    // The old primary is still a member, so there is no need to wait for the new one.
+    SnapshotRef current;
+    REQUIRE(cm.GetSnapshot(kInvalidEpoch, current).ok() && current == added);
+    REQUIRE(Eventually([&] { return d.creatingExtra.load(); }));
+    REQUIRE(cm.NotifyViewUpdate(View(3)).ok());
+    REQUIRE(cm.GetSnapshot(kInvalidEpoch, current).ok() && current->globalEpoch == 3);
+    {
+        std::lock_guard<std::mutex> hold(d.lock);
+        d.holdExtraEndpoint = false;
+        d.handshake.notify_all();
+    }
+    REQUIRE(Eventually([&] { return d.created == 2 && d.deleted == 1; }));
+    ConnectionChoice old{}, replacement{};
+    SelectedPath q{};
+    QpDebit outstanding;
+    REQUIRE(cm.SelectConnection(load, old) == Availability::Ready);
+    REQUIRE(cm.SelectQP(old, 2, q) == Availability::Ready);
+    REQUIRE(cm.ConsumeQPInflight(load, q, 2, Clock::now(), outstanding) == Availability::Ready);
+    const auto original = old.id;
+    q = {};
+    old = {};
+    auto changed = std::make_shared<Snapshot>(*View(4));
+    changed->view.nodeViews.at(10).endpoints.front().ip = "10.0.0.5";
+    REQUIRE(cm.NotifyViewUpdate(changed).ok());
+    REQUIRE(Eventually([&] {
+        return cm.GetSnapshot(kInvalidEpoch, current).ok() && current == changed &&
+               cm.SelectConnection(load, replacement) == Availability::Ready;
+    }));
+    REQUIRE(replacement.id != original && d.Alive(original));
+    NodeId node{};
+    REQUIRE(cm.GetNodeId(original, node).ok() && node == 10);
+    cm.ReleaseQPInflight(std::move(outstanding));
+    REQUIRE(Eventually([&] { return cm.GetNodeId(original, node).code == StatusCode::NOT_FOUND; }));
+    REQUIRE(!d.Alive(original) && d.Alive(replacement.id));
+    replacement = {};
+    REQUIRE(cm.Stop().ok() && d.created == 3 && d.deleted == 3);
     return true;
 }
 
@@ -451,6 +566,16 @@ bool Balance()
         REQUIRE(Eventually([&] {
             return cm.SelectConnection(load, second) == Availability::Ready && first.id != second.id;
         }));
+        // First has 11 data + 2 admin left. Second has 12 data + 0 admin.
+        // Overall available capacity determines the preferred usable connection.
+        ConnectionChoice admin{}, preferred{};
+        SelectedPath control{};
+        QpDebit full;
+        REQUIRE(cm.SelectConnection(query, admin) == Availability::Ready && admin.id == second.id);
+        REQUIRE(cm.SelectAdminQP(admin, control) == Availability::Ready);
+        REQUIRE(cm.ConsumeQPInflight(query, control, 2, Clock::now(), full) == Availability::Ready);
+        REQUIRE(cm.SelectConnection(load, preferred) == Availability::Ready && preferred.id == first.id);
+        cm.ReleaseQPInflight(std::move(full));
         cm.ReleaseQPInflight(std::move(busy));
     }
     REQUIRE(cm.Stop().ok() && d.deleted == 2);
@@ -461,6 +586,6 @@ bool Balance()
 int main()
 {
     if (!Publication() || !Preflight() || !EarlyFatal() || !Selection() || !Failure() ||
-        !Probes() || !Balance()) { return 1; }
-    std::cout << "C1 C2 C3 C4 C5 C6 PASS\n";
+        !Probes() || !Balance() || !EndpointChanges()) { return 1; }
+    std::cout << "C1 C2 C3 C4 C5 C6 + endpoint retirement PASS\n";
 }

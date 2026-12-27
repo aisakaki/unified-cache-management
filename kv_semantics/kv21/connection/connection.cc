@@ -122,6 +122,7 @@ Status ConnectionManager::Start(const ConnectionOptions& options)
     try {
         s.builders.reserve(2);
         for (int i = 0; i < 2; ++i) { s.builders.emplace_back(&State::BuilderLoop, &s); }
+        s.publisher = std::thread(&State::PublicationLoop, &s);
         s.recovery = std::thread(&State::RecoveryLooper, &s);
         s.watcher = std::thread(&State::QPErrorWatcher, &s);
         if (s.probesEnabled) { s.keepAlive = std::thread(&State::KeepAliveLooper, &s); }
@@ -139,6 +140,7 @@ void ConnectionManager::State::Join()
 {
     if (keepAlive.joinable()) { keepAlive.join(); }
     if (watcher.joinable()) { watcher.join(); }
+    if (publisher.joinable()) { publisher.join(); }
     if (recovery.joinable()) { recovery.join(); }
     for (auto& worker : builders) {
         if (worker.joinable()) { worker.join(); }
@@ -174,6 +176,7 @@ Status ConnectionManager::Stop()
     s.connectionQueue.clear();
     s.reconnectionQueue.clear();
     s.connGroups.clear();
+    s.pending.reset();
     s.latest.reset();
     s.snapshots.clear();
     Status result = Status::OK();
@@ -233,6 +236,23 @@ void ConnectionManager::State::CheckPublication(PublishRound& round, TimePoint n
     snapshots.push_front(latest);
     while (snapshots.size() > config.snapshotCapacity) { snapshots.pop_back(); }
     round.published = true;
+}
+
+void ConnectionManager::State::PublicationLoop()
+{
+    std::unique_lock<std::mutex> lock(mutex);
+    while (running) {
+        wake.wait(lock, [&] { return !running || pending.has_value(); });
+        if (!running) { break; }
+        CheckPublication(*pending, Clock::now());
+        if (pending->published) {
+            pending.reset();
+            wake.notify_all();
+        } else {
+            const auto deadline = *pending->firstSubmission + 1s;
+            wake.wait_until(lock, deadline);
+        }
+    }
 }
 
 std::shared_ptr<PathLifetime> ConnectionManager::State::AddConnection(ConnectionSpec spec)
@@ -316,7 +336,8 @@ Status ConnectionManager::ValidateViewUpdate(SnapshotRef candidate) const
 {
     auto& s = *state_;
     std::lock_guard<std::mutex> update(s.publications);
-    std::lock_guard<std::mutex> lock(s.mutex);
+    std::unique_lock<std::mutex> lock(s.mutex);
+    s.wake.wait(lock, [&] { return !s.running || !s.pending; });
     if (candidate && s.latest && s.latest->globalEpoch == candidate->globalEpoch) {
         return Invalid("duplicate epoch");
     }
@@ -330,6 +351,8 @@ Status ConnectionManager::NotifyViewUpdate(SnapshotRef candidate)
     auto& s = *state_;
     std::lock_guard<std::mutex> update(s.publications);
     std::unique_lock<std::mutex> lock(s.mutex);
+    // Serialize changes against the last published view, never against an unready candidate.
+    s.wake.wait(lock, [&] { return !s.running || !s.pending; });
     SnapshotDiff diff;
     std::vector<State::Plan> plans;
     auto status = s.PlanUpdate(candidate, diff, plans);
@@ -339,14 +362,16 @@ Status ConnectionManager::NotifyViewUpdate(SnapshotRef candidate)
         auto group = s.connGroups.find(id);
         if (group == s.connGroups.end()) { continue; }
         for (auto& path : group->second.connections) { path->Retire(); }
-        s.connGroups.erase(group);
     }
     State::PublishRound round{std::move(candidate), {}, {}, false};
     for (auto& p : plans) {
         auto& group = s.connGroups[p.group.nodeId];
         auto& retained = p.group.connections;
         for (const auto& path : group.connections) {
-            if (std::find(retained.begin(), retained.end(), path) == retained.end()) { path->Retire(); }
+            if (std::find(retained.begin(), retained.end(), path) == retained.end()) {
+                path->Retire();
+                retained.push_back(path);  // RecoveryLooper removes it after disconnect.
+            }
         }
         round.affected.push_back(p.group.nodeId);
         for (auto& spec : p.additions) {
@@ -357,14 +382,14 @@ Status ConnectionManager::NotifyViewUpdate(SnapshotRef candidate)
         }
         group = std::move(p.group);
     }
-    s.recoveryRequested = true;
+    s.CheckPublication(round, Clock::now());
+    if (!round.published) { s.pending.emplace(std::move(round)); }
     s.wake.notify_all();
-    while (s.running) {
-        s.CheckPublication(round, Clock::now());
-        if (round.published) { return Status::OK(); }
-        s.wake.wait_until(lock, *round.firstSubmission + 1s);
-    }
-    return Status::Error(StatusCode::CANCELED, "CM stopped before publication");
+    // Startup needs a published snapshot. Subsequent builds leave the previous
+    // version readable while the publisher waits for readiness or the deadline.
+    if (!s.latest) { s.wake.wait(lock, [&] { return !s.running || !s.pending; }); }
+    if (!s.running) { return Status::Error(StatusCode::CANCELED, "CM stopped before publication"); }
+    return Status::OK();
 }
 
 void ConnectionManager::State::BuilderLoop()
@@ -408,7 +433,7 @@ void ConnectionManager::State::RunConnectionTask(ConnectionTask task)
     path.connected = status.ok();
     if (path.state == ConnectionState::Deleting || !running) {
         // If a deleted endpoint connected late, the reaper owns the provider handle.
-        recoveryRequested = true;
+        return;
     } else if (!status.ok()) {
         path.state = ConnectionState::Failed;
         const auto& retry = config.reconnectDelays;
@@ -427,10 +452,7 @@ void ConnectionManager::State::RunConnectionTask(ConnectionTask task)
             if (path.earlyFailures.test(qp.id)) { Drain(qp); }
         }
         path.state = ConnectionState::Active;
-        if (path.NeedReconnect()) {
-            path.state = ConnectionState::Failed;
-            recoveryRequested = true;
-        }
+        if (path.NeedReconnect()) { path.state = ConnectionState::Failed; }
     }
     wake.notify_all();
 }
@@ -439,9 +461,7 @@ void ConnectionManager::State::RecoveryLooper()
 {
     std::unique_lock<std::mutex> lock(mutex);
     while (running) {
-        wake.wait_for(lock, 1s, [&] { return !running || recoveryRequested; });
-        if (!running) { break; }
-        recoveryRequested = false;
+        if (wake.wait_for(lock, 1s, [&] { return !running; })) { break; }
         std::vector<ConnectionId> disconnect;
         for (auto& record : paths) {
             auto& path = *record.second;
@@ -449,10 +469,8 @@ void ConnectionManager::State::RecoveryLooper()
             // queued with backoff; this loop must not enqueue it a second time.
             const bool retired = path.state == ConnectionState::Deleting;
             if (!path.connected || (!retired && !path.NeedReconnect())) { continue; }
-            const long owners = retired ? 1 : 2;  // path table + optional group
-            if (!path.forceDisconnect && (!path.Drained() || record.second.use_count() > owners)) {
-                continue;
-            }
+            // Only the path table and connection group may still own the path.
+            if (!path.Drained() || record.second.use_count() != 2) { continue; }
             if (!retired) { path.state = ConnectionState::Failed; }
             disconnect.push_back(record.first);
         }
@@ -463,7 +481,6 @@ void ConnectionManager::State::RecoveryLooper()
             auto& record = paths.at(id);
             if (!status.ok()) { continue; }
             record->connected = false;
-            record->forceDisconnect = false;
             // Recheck the desired endpoint after calling out without a lock.
             auto group = connGroups.find(record->spec.node);
             if (running && record->state != ConnectionState::Deleting &&
@@ -482,6 +499,15 @@ void ConnectionManager::State::RecoveryLooper()
         reconnectionQueue.erase(std::remove_if(reconnectionQueue.begin(), reconnectionQueue.end(),
             [](const auto& t) { return t.target->state == ConnectionState::Deleting; }),
             reconnectionQueue.end());
+        for (auto it = connGroups.begin(); it != connGroups.end();) {
+            auto& group = it->second.connections;
+            group.erase(std::remove_if(group.begin(), group.end(), [](const auto& path) {
+                return path->state == ConnectionState::Deleting && !path->connected &&
+                       path->Drained() && path.use_count() == 2;
+            }), group.end());
+            if (group.empty()) { it = connGroups.erase(it); }
+            else { ++it; }
+        }
         for (auto it = paths.begin(); it != paths.end();) {
             const auto& path = *it->second;
             if (path.state == ConnectionState::Deleting && !path.connected && path.Drained() &&
@@ -508,12 +534,10 @@ Status ConnectionManager::State::ChangeState(PathId id, ChannelState state)
         if (!path.IsActive() || qp->channelState == ChannelState::Draining) {
             return Invalid("cannot activate retiring QP");
         }
-        if (qp->channelState != state) { qp->lastIoTime = Clock::now(); }
+        if (qp->channelState != state) { qp->lastSendTime = Clock::now(); }
         qp->channelState = state;
     } else {
         Drain(*qp);
-        recoveryRequested = true;
-        wake.notify_all();
     }
     return Status::OK();
 }
@@ -540,22 +564,22 @@ void ConnectionManager::State::QPErrorWatcher()
     }
 }
 
-Status ConnectionManager::DisconnectTimedOut(PathId id)
+Status ConnectionManager::GetNodeId(ConnectionId id, NodeId& out) const
 {
     auto& s = *state_;
     std::lock_guard<std::mutex> lock(s.mutex);
-    if (!s.running) { return Stopped(); }
-    if (!s.Find(id)) { return Status::Error(StatusCode::NOT_FOUND, "timeout path missing"); }
-    auto& path = *s.paths.at(id.connId);
-    if (!path.connected) { return Status::OK(); }  // Already disconnected.
-    if (path.state != ConnectionState::Deleting) { path.state = ConnectionState::Failed; }
-    for (auto& qp : path.qpHandlers) { Drain(qp); }
-    // Request disconnect even with retained debits. This only stops new sends;
-    // the completion path still owns every debit and all memory safety checks.
-    path.forceDisconnect = true;
-    s.recoveryRequested = true;
-    s.wake.notify_all();
+    const auto it = s.paths.find(id);
+    if (it == s.paths.end()) { return Status::Error(StatusCode::NOT_FOUND, "connection missing"); }
+    // A pinned, retiring path must still resolve its original node for settlement.
+    out = it->second->spec.node;
     return Status::OK();
+}
+
+void ConnectionManager::RecordSend(PathId id, TimePoint when) noexcept
+{
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (auto* qp = s.Find(id)) { qp->lastSendTime = std::max(when, qp->lastSendTime); }
 }
 
 Status ConnectionManager::GetQPState(PathId id, QpState& out) const
@@ -564,8 +588,10 @@ Status ConnectionManager::GetQPState(PathId id, QpState& out) const
     std::lock_guard<std::mutex> lock(s.mutex);
     auto* q = s.Find(id);
     if (!q) { return Status::Error(StatusCode::NOT_FOUND, "QP missing"); }
-    out = {s.paths.at(id.connId)->state, q->channelState, q->availableInflightIO,
-           q->capacity - q->availableInflightIO, q->lastIoTime};
+    const auto& path = *s.paths.at(id.connId);
+    const auto active = path.IsActive() && q->channelState == ChannelState::Active;
+    out = {path.state, q->channelState, active ? q->availableInflightIO : 0,
+           q->capacity - q->availableInflightIO, q->lastSendTime};
     return Status::OK();
 }
 
@@ -595,8 +621,8 @@ std::size_t ConnectionManager::GetAvailableInflight(ConnectionId id, std::option
 bool ConnectionManager::State::ProbeEligible(PathLifetime& path, QPHandler& q, TimePoint now) const
 {
     return probesEnabled && path.IsActive() && q.channelState == ChannelState::Active &&
-           q.availableInflightIO == q.capacity && now >= q.lastIoTime &&
-           now - q.lastIoTime >= config.keepAliveInterval;
+           q.availableInflightIO == q.capacity && now >= q.lastSendTime &&
+           now - q.lastSendTime > config.keepAliveInterval;
 }
 
 void ConnectionManager::State::KeepAliveLooper()
@@ -634,18 +660,44 @@ void ConnectionManager::State::KeepAliveLooper()
     }
 }
 
+Availability ConnectionManager::HasAvailableConnection(const PathRequest& request) const
+{
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (request.probe || request.command == Command::KeepAlive) {
+        if (!s.running || request.command != Command::KeepAlive || !request.probe ||
+            request.node != request.probe->node) { return Availability::StaleProbe; }
+        const auto target = request.probe->target;
+        auto* q = s.Find(target);
+        if (!q) { return Availability::StaleProbe; }
+        auto& path = *s.paths.at(target.connId);
+        return path.spec.node == request.node && s.ProbeEligible(path, *q, Clock::now())
+               ? Availability::Ready : Availability::StaleProbe;
+    }
+    return s.ChooseConnection(request, nullptr);
+}
+
 Availability ConnectionManager::SelectConnection(const PathRequest& request, ConnectionChoice& out)
 {
     auto& s = *state_;
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto group = s.connGroups.find(request.node);
-    if (!s.running || request.probe || request.command == Command::KeepAlive ||
-        group == s.connGroups.end() || group->second.connections.empty()) {
+    return s.ChooseConnection(request, &out);
+}
+
+Availability ConnectionManager::State::ChooseConnection(const PathRequest& request,
+                                                          ConnectionChoice* out) const
+{
+    const auto group = connGroups.find(request.node);
+    if (!running || request.probe || request.command == Command::KeepAlive ||
+        group == connGroups.end() || group->second.connections.empty()) {
         return Availability::NoPath;
     }
     const auto& connections = group->second.connections;
-    static thread_local std::mt19937 engine{std::random_device{}()};
-    auto i = std::uniform_int_distribution<std::size_t>(0, connections.size() - 1)(engine);
+    std::size_t i = 0;
+    if (out) {
+        static thread_local std::mt19937 engine{std::random_device{}()};
+        i = std::uniform_int_distribution<std::size_t>(0, connections.size() - 1)(engine);
+    }
     std::size_t most = 0;
     bool hasClass = false;
     for (std::size_t checked = 0; checked < connections.size(); ++checked) {
@@ -654,17 +706,21 @@ Availability ConnectionManager::SelectConnection(const PathRequest& request, Con
         if (!path->IsActive()) { continue; }
         const bool admin = path->UseAdmin(request.command);
         std::size_t total = 0;
+        bool eligible = false;
         for (const auto& qp : path->qpHandlers) {
-            if (qp.channelState == ChannelState::Active && qp.isAdminQP == admin) {
+            if (qp.channelState != ChannelState::Active) { continue; }
+            total += qp.availableInflightIO;
+            if (qp.isAdminQP == admin) {
                 hasClass = true;
-                total += qp.availableInflightIO;
+                if (qp.availableInflightIO) { eligible = true; }
             }
         }
-        // Score only QPs eligible for this command. Idle admin capacity cannot
-        // make a zero-credit data connection look load-balanced.
+        // Score total active capacity only among paths usable by this command.
+        if (!eligible) { continue; }
+        if (!out) { return Availability::Ready; }
         if (total > most) {
             most = total;
-            out = {path, path->spec.id, request.command, admin};
+            *out = {path, path->spec.id, request.command, admin};
         }
     }
     if (most) { return Availability::Ready; }
@@ -771,7 +827,6 @@ Availability ConnectionManager::ConsumeQPInflight(const PathRequest& request,
     }
     if (q->availableInflightIO < n) { return Availability::NoCredit; }
     q->availableInflightIO -= n;
-    q->lastIoTime = std::max(now, q->lastIoTime);
     q->unsignalWQENum = (q->unsignalWQENum + 1) % 128;
     out.path = id;
     out.ioNum = n;
@@ -791,9 +846,6 @@ void ConnectionManager::ReleaseQPInflight(QpDebit original) noexcept
     q->availableInflightIO += original.ioNum;
     if (q->channelState == ChannelState::Draining && q->availableInflightIO == q->capacity) {
         q->channelState = ChannelState::Failed;
-        original.pin.reset();
-        s.recoveryRequested = true;
-        s.wake.notify_all();
     }
 }
 
