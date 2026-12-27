@@ -8,15 +8,15 @@ namespace kv::v21 {
 
 class WriteRspLooper final : public ResponseSlots {
 public:
-    WriteRspLooper(PathControl&, Buffers&);
+    WriteRspLooper(PathControl&, Buffers&, NodeCredits&, Provider&);
     ~WriteRspLooper() override;
     // Start after buffer layout is ready. Stop after producers have drained or withdrawn.
     // A busy stop keeps the scanners alive and preserves the original bindings.
     Status Start(std::size_t scanners);
     Status Stop();
     // Only the producer owning this reservation may bind or withdraw before publication.
-    Status Associate(SlotKey, CommandRecord&&) override;
-    CommandRecord Withdraw(SlotKey) override;
+    Status Associate(SlotKey, CommandRecord&&, QpDebit*&) override;
+    CommandRecord WithdrawDraft(SlotKey) override;
     // One scanner owns each group. Status reports scanner errors, not business success.
     Status ScanOnce(std::size_t scanner);
 

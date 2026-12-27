@@ -24,7 +24,64 @@ auto Pin()
     return std::shared_ptr<const PathLifetime>(owner, reinterpret_cast<const PathLifetime*>(owner.get()));
 }
 
-struct Paths final : PathControl {
+struct ErrorPort final : Provider {
+    unsigned requests{}, attempts{};
+    Status RequestQPError(PathId path) override
+    {
+        CHECK(path.connId == 41 && path.qpId == 2);
+        ++attempts;
+        if (!requests) { ++requests; }  // Provider coalesces requests for the same path.
+        return Status::OK();
+    }
+    Status ResolveMemory(const SelectedPath&, Range<const Buffer>, Range<MrUse>) const override
+    { std::abort(); }
+    Status AsyncSend(const SealedGroup&, const MemAddr&, const MemAddr&) noexcept override
+    { std::abort(); }
+    Status CheckWritersStopped(WRGroupId) const override { std::abort(); }
+    Status Malloc(std::size_t, MemType, MemAddr&) override { std::abort(); }
+    Status Free(MemType, MemAddr&) override { std::abort(); }
+    Status Init(const IoLimits&, const ConnectionOptions&) override { std::abort(); }
+    Status Start(const BufferLayout&) override { std::abort(); }
+    Status Quiesce() override { std::abort(); }
+    Status Shutdown() override { std::abort(); }
+    Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) override { std::abort(); }
+    Status DeleteConnection(ConnectionId) override { std::abort(); }
+    Status PollQPEvent(QpEvent&) override { std::abort(); }
+    Status RegisterRegions(Range<const MemoryRegion>, std::vector<RegisteredMemory>&,
+                           std::vector<RegistrationOutcome>&) override { std::abort(); }
+    Status UnregisterRegions(Range<const RegisteredMemory>,
+                             std::vector<RegistrationOutcome>&) override { std::abort(); }
+};
+
+struct Paths final : PathControl, NodeCredits {
+    ChannelState state{ChannelState::Active};
+    unsigned reduced{};
+    Status GetNodeId(ConnectionId id, NodeId& node) const override
+    {
+        CHECK(id == 41);
+        node = 7;
+        return Status::OK();
+    }
+    Status AddNodeWQE(NodeId, std::size_t) noexcept override { std::abort(); }
+    Status ReduceNodeWQE(NodeId node, std::size_t n) noexcept override
+    {
+        CHECK(node == 7 && n == 1);
+        ++reduced;
+        return Status::OK();
+    }
+    Availability HasAvailableConnection(const PathRequest&) const override { std::abort(); }
+    Status GetQPState(PathId, QpState& out) const override
+    {
+        out.channel = state;
+        return Status::OK();
+    }
+    Status UpdateQPState(PathId, ChannelState next) override
+    {
+        CHECK(next == ChannelState::Draining && state == ChannelState::Active);
+        state = next;
+        return Status::OK();
+    }
+    void RecordSend(PathId, TimePoint) noexcept override { std::abort(); }
     std::size_t returned{};
     std::size_t calls{};
     void ReleaseQPInflight(QpDebit debit) noexcept override
@@ -59,6 +116,7 @@ struct Slots final : Buffers {
     std::size_t released{};
     std::byte flags[128]{};
     bool stopped{};
+    TimePoint sent{std::chrono::steady_clock::now()};
     bool IsReserved(SlotKey key) const override
     {
         return key.wrGroupId == 0 && key.slotId < 2 && !published.load();
@@ -70,7 +128,7 @@ struct Slots final : Buffers {
         if (manualScan && caller != std::this_thread::get_id()) { return false; }
         if (!published.load() || released) { return false; }
         cursor = 0;
-        out = {0, 2, settled, &wr, flags};
+        out = {0, 2, settled, &wr, sent, flags};
         return true;
     }
     void MarkProcessed(SlotKey key) override
@@ -107,11 +165,7 @@ struct Slots final : Buffers {
     {
         auto batch = std::make_shared<SubBatchContext>();
         batch->results.resize(n);
-        QpDebit token;
-        token.pin = Pin();
-        token.path = {41, 2};
-        token.ioNum = n;
-        return {std::move(token), Command::Exist, std::move(batch), {}};
+        return {{}, Command::Exist, std::move(batch), {}};
     }
 
     BatchRef Register(ResponseSlots& bindings, SlotId slot, std::uint8_t n)
@@ -123,7 +177,13 @@ struct Slots final : Buffers {
         codec::Put(m + 6, n);
         auto record = Record(n);
         auto batch = record.batch;
-        CHECK(bindings.Associate({0, slot}, std::move(record)).ok());
+        QpDebit* draft{};
+        CHECK(bindings.Associate({0, slot}, std::move(record), draft).ok());
+        CHECK(draft && !draft->pin);
+        draft->pin = Pin();
+        draft->path = {41, 2};
+        draft->ioNum = n;
+        CHECK(!bindings.WithdrawDraft({0, slot}).batch);
         CHECK(!record.debit.pin && !record.batch);
         CHECK(batch->response && batch->response->slotId == slot && batch->response->wrGroupId == 0);
         return batch;
@@ -134,34 +194,38 @@ void AssociationOwnership()
 {
     Slots bm;
     Paths cm;
-    WriteRspLooper loop(cm, bm);
+    ErrorPort device;
+    WriteRspLooper loop(cm, bm, cm, device);
     auto record = Slots::Record(2);
+    QpDebit* draft{};
     const SlotKey key{0, 0};
-    CHECK(!loop.Associate(key, std::move(record)).ok());
+    CHECK(!loop.Associate(key, std::move(record), draft).ok());
     bm.layout.wrGroupCount = 0;
     CHECK(!loop.Start(1).ok());
     bm.layout.wrGroupCount = 1;
     CHECK(loop.Start(1).ok());
-    CHECK(!loop.Associate({1, 0}, std::move(record)).ok());
-    CHECK(!loop.Associate({0, 2}, std::move(record)).ok());
-    CHECK(!loop.Associate({0, 1024}, std::move(record)).ok());
-    CHECK(record.debit.pin && record.batch && !record.batch->response);
-    auto first = bm.Register(loop, 0, 2);
-    CHECK(!loop.Associate(key, std::move(record)).ok());
-    CHECK(record.debit.pin && record.batch && !record.batch->response);
+    CHECK(!loop.Associate({1, 0}, std::move(record), draft).ok());
+    CHECK(!loop.Associate({0, 2}, std::move(record), draft).ok());
+    CHECK(!loop.Associate({0, 1024}, std::move(record), draft).ok());
+    CHECK(!record.debit.pin && record.batch && !record.batch->response);
+    auto initial = Slots::Record(2);
+    auto first = initial.batch;
+    CHECK(loop.Associate(key, std::move(initial), draft).ok());
+    CHECK(!loop.Associate(key, std::move(record), draft).ok());
+    CHECK(!record.debit.pin && record.batch && !record.batch->response);
     CHECK(loop.Stop().code == StatusCode::RESOURCE_BUSY);
     std::weak_ptr<SubBatchContext> retained = first;
     first.reset();
     CHECK(!retained.expired());
     {
-        auto withdrawn = loop.Withdraw(key);
+        auto withdrawn = loop.WithdrawDraft(key);
         CHECK(withdrawn.batch == retained.lock() && !withdrawn.batch->response);
-        CHECK(withdrawn.debit.pin && withdrawn.debit.ioNum == 2);
-        CHECK(!loop.Withdraw(key).debit.pin);
+        CHECK(!withdrawn.debit.pin && !withdrawn.debit.ioNum);
+        CHECK(!loop.WithdrawDraft(key).batch);
     }
     CHECK(retained.expired());
-    CHECK(loop.Associate(key, std::move(record)).ok());
-    CHECK(loop.Withdraw(key).debit.pin);
+    CHECK(loop.Associate(key, std::move(record), draft).ok());
+    CHECK(loop.WithdrawDraft(key).batch);
     CHECK(!bm.wqe && !cm.calls && !bm.settled && !bm.released);
     CHECK(loop.Stop().ok());
     CHECK(loop.Start(1).ok() && loop.Stop().ok());
@@ -171,17 +235,24 @@ void Exercise()
 {
     Slots bm;
     Paths cm;
-    WriteRspLooper loop(cm, bm);
+    ErrorPort device;
+    WriteRspLooper loop(cm, bm, cm, device);
     CHECK(!loop.Start(0).ok());
     CHECK(loop.Start(1).ok() && !loop.Start(1).ok());
     auto first = bm.Register(loop, 0, 2);
     auto second = bm.Register(loop, 1, 3);
     bm.published.store(true);
-    CHECK(!loop.Withdraw({0, 1}).debit.pin);  // No withdrawal after publication.
+    CHECK(!loop.WithdrawDraft({0, 1}).debit.pin);  // No withdrawal after publication.
+    QpDebit* draft{};
     auto late = Slots::Record(3);
-    CHECK(!loop.Associate({0, 1}, std::move(late)).ok() && late.debit.pin && late.batch);
+    CHECK(!loop.Associate({0, 1}, std::move(late), draft).ok() && !late.debit.pin && late.batch);
     CHECK(!loop.ScanOnce(1).ok() && loop.ScanOnce(0).ok());
     CHECK(!first->completed && !second->completed && !cm.calls);
+    CHECK(!device.requests);
+    bm.sent -= std::chrono::seconds(2);
+    CHECK(loop.ScanOnce(0).ok() && loop.ScanOnce(0).ok());
+    CHECK(device.attempts == 2 && device.requests == 1 && cm.state == ChannelState::Draining);
+    CHECK(!cm.calls && !cm.reduced && !bm.wqe && !first->completed && !second->completed);
     IoResult results[] = {{StatusCode::OK, true, {}}, {StatusCode::OK, false, {}},
                           {StatusCode::NOT_FOUND, {}, {}}};
     auto& response = bm.wr.slots[1];
@@ -210,7 +281,7 @@ void Exercise()
     CHECK(first->writersStopped && second->writersStopped);
     CHECK(first->results[1].code == StatusCode::CONNECTION_ERROR);
     CHECK(second->results[0].exists == true && second->results[2].code == StatusCode::NOT_FOUND);
-    CHECK(bm.released == 1 && bm.wqe == 2 && cm.calls == 2 && cm.returned == 5);
+    CHECK(bm.released == 1 && bm.wqe == 2 && cm.reduced == 2 && cm.calls == 2 && cm.returned == 5);
     CHECK(loop.Stop().ok());
 }
 }  // namespace
@@ -221,7 +292,8 @@ static void ConcurrentPublication()
 {
     Slots bm(false);
     Paths cm;
-    WriteRspLooper loop(cm, bm);
+    ErrorPort device;
+    WriteRspLooper loop(cm, bm, cm, device);
     CHECK(loop.Start(1).ok());
     auto a = bm.Register(loop, 0, 1);
     auto b = bm.Register(loop, 1, 1);

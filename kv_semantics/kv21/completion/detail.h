@@ -10,9 +10,13 @@
 namespace kv::v21 {
 
 struct WriteRspLooper::State {
-    State(PathControl& cm, Buffers& bm) : paths(cm), buffers(bm) {}
+    State(PathControl& cm, Buffers& bm, NodeCredits& nc, Provider& device)
+        : paths(cm), buffers(bm), nodes(nc), provider(device) {}
     PathControl& paths;
     Buffers& buffers;
+    NodeCredits& nodes;
+    Provider& provider;
+    Status RequestTimeout(SlotKey);
     // Fixed before producers start. BM publication hands each group to its one scanner.
     std::vector<std::array<std::optional<CommandRecord>, kSlotsPerGroup>> bindings;
     CommandRecord* Lookup(SlotKey);

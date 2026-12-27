@@ -8,8 +8,9 @@ namespace {
 Status Invalid(const char* reason) { return Status::Error(StatusCode::INVALID_ARGUMENT, reason); }
 }  // namespace
 
-WriteRspLooper::WriteRspLooper(PathControl& paths, Buffers& buffers)
-    : state_(std::make_unique<State>(paths, buffers)) {}
+WriteRspLooper::WriteRspLooper(PathControl& paths, Buffers& buffers,
+                               NodeCredits& nodes, Provider& provider)
+    : state_(std::make_unique<State>(paths, buffers, nodes, provider)) {}
 
 WriteRspLooper::~WriteRspLooper() { state_->Join(); }
 
@@ -72,24 +73,28 @@ Status WriteRspLooper::Stop()
     return Status::OK();
 }
 
-Status WriteRspLooper::Associate(SlotKey key, CommandRecord&& record)
+Status WriteRspLooper::Associate(SlotKey key, CommandRecord&& record, QpDebit*& draft)
 {
+    draft = nullptr;
     auto& s = *state_;
     if (key.wrGroupId >= s.bindings.size() || key.slotId >= kSlotsPerGroup ||
-        !s.buffers.IsReserved(key) || !record.batch || !record.debit.pin || !record.debit.ioNum ||
+        !s.buffers.IsReserved(key) || !record.batch || record.debit.pin || record.debit.ioNum ||
         record.batch->completed.load() || record.batch->response) {
-        return Invalid("association needs a reserved slot, a fresh batch and a valid debit");
+        return Invalid("association needs a reserved slot, a fresh batch and an empty debit");
     }
     auto& binding = s.bindings[key.wrGroupId][key.slotId];
     if (binding) { return Invalid("slot already bound"); }
     record.batch->response = key;
     binding.emplace(std::move(record));
+    draft = &binding->debit;
     return Status::OK();
 }
 
-CommandRecord WriteRspLooper::Withdraw(SlotKey key)
+CommandRecord WriteRspLooper::WithdrawDraft(SlotKey key)
 {
     if (!state_->buffers.IsReserved(key)) { return {}; }
+    auto* record = state_->Lookup(key);
+    if (!record || record->debit.pin) { return {}; }
     return state_->Detach(key);
 }
 
@@ -143,12 +148,19 @@ Status WriteRspLooper::State::ScanOnce(std::size_t scanner)
     // Reserve before any debit is detached so allocation failure cannot lose its owner.
     waiting.reserve(view.slotNum);
     Status firstError;
+    const bool expired = std::chrono::steady_clock::now() - view.sendTime > std::chrono::seconds(1);
     for (std::size_t i = 0; i < view.slotNum; ++i) {
         const auto mask = std::byte(1U << (i % 8));
         if ((view.responseBitmap[i / 8] & mask) != std::byte{}) { continue; }
         const auto& response = view.image->slots[i];
-        if (!codec::Ready(response)) { continue; }
         SlotKey key{view.id, static_cast<SlotId>(i)};
+        if (!codec::Ready(response)) {
+            if (expired) {
+                auto rc = RequestTimeout(key);
+                if (!rc.ok() && firstError.ok()) { firstError = std::move(rc); }
+            }
+            continue;
+        }
         BatchRef batch;
         auto rc = Settle(key, response, batch);
         if (!rc.ok()) {
@@ -170,6 +182,26 @@ Status WriteRspLooper::State::ScanOnce(std::size_t scanner)
         local.waitingForWriters.erase(view.id);
     }
     return firstError;
+}
+
+Status WriteRspLooper::State::RequestTimeout(SlotKey key)
+{
+    auto* record = Lookup(key);
+    if (!record || !record->debit.pin) { return Invalid("timeout without an active command"); }
+    if (record->errorRequested) { return Status::OK(); }
+    const auto path = record->debit.path;
+    QpState state{};
+    auto rc = paths.GetQPState(path, state);
+    if (!rc.ok()) { return rc; }
+    if (state.channel == ChannelState::Active) {
+        rc = paths.UpdateQPState(path, ChannelState::Draining);
+        if (!rc.ok()) { return rc; }
+    }
+    // View deletion and watcher events can already have marked this QP Draining.
+    // That is not evidence that the provider has flushed the original response.
+    rc = provider.RequestQPError(path);
+    if (rc.ok()) { record->errorRequested = true; }
+    return rc;
 }
 
 Status WriteRspLooper::State::Decode(const WriteRsp& rsp, const CommandRecord& record,
@@ -219,6 +251,11 @@ Status WriteRspLooper::State::Settle(SlotKey key, const WriteRsp& rsp, BatchRef&
         return Invalid("slot metadata does not match original reservation");
     }
     auto status = Decode(rsp, *record, {batch->results.data(), batch->results.size()});
+    if (!status.ok()) { return status; }
+    NodeId node{};
+    status = paths.GetNodeId(debit.path.connId, node);
+    if (!status.ok()) { return status; }
+    status = nodes.ReduceNodeWQE(node, 1);
     if (!status.ok()) { return status; }
     auto settled = Detach(key);
     completed = std::move(settled.batch);
