@@ -22,7 +22,26 @@ auto Pin()
     return std::shared_ptr<const PathLifetime>(owner, reinterpret_cast<const PathLifetime*>(owner.get()));
 }
 
-struct Paths final : PathControl {
+struct Paths final : PathControl, NodeCredits {
+    int commands{};
+    int sends{};
+    Status GetNodeId(ConnectionId, NodeId&) const override { std::abort(); }
+    Availability HasAvailableConnection(const PathRequest&) const override { return selection; }
+    Status GetQPState(PathId, QpState&) const override { std::abort(); }
+    Status UpdateQPState(PathId, ChannelState) override { std::abort(); }
+    void RecordSend(PathId path, TimePoint) noexcept override { CHECK(path.connId == 41); ++sends; }
+    Status AddNodeWQE(NodeId node, std::size_t n) noexcept override
+    {
+        CHECK(node == 10 && n == 1);
+        ++commands;
+        return Status::OK();
+    }
+    Status ReduceNodeWQE(NodeId node, std::size_t n) noexcept override
+    {
+        CHECK(node == 10 && n == 1 && commands > 0);
+        --commands;
+        return Status::OK();
+    }
     int inflight = 0;
     unsigned selections{};
     unsigned consumes{};
@@ -65,6 +84,7 @@ struct Paths final : PathControl {
         consumed = path.id.qpId;
         if (debit == Availability::Ready) {
             inflight += static_cast<int>(n);
+            out.signaled = consumes % 128 == 0;
             out.ioNum = n;
             out.path = path.id;
             out.pin = path.connection.pin;
@@ -107,6 +127,7 @@ struct Device final : Provider {
     Status Quiesce() override { std::abort(); }
     Status Shutdown() override { std::abort(); }
     Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) override { std::abort(); }
+    Status RequestQPError(PathId) override { std::abort(); }
     Status DeleteConnection(ConnectionId) override { std::abort(); }
     Status PollQPEvent(QpEvent&) override { std::abort(); }
     Status RegisterRegions(Range<const MemoryRegion>, std::vector<RegisteredMemory>&,
@@ -116,6 +137,7 @@ struct Device final : Provider {
 };
 
 struct Storage final : Buffers {
+    SGEBuffer image{};
     bool failEncode{}, failSeal{}, failGroup{};
     int remaining = 2048;
     bool open{};
@@ -141,7 +163,7 @@ struct Storage final : Buffers {
             return {{StatusCode::IN_PROGRESS, {}}, 0, true};
         }
         CHECK(remaining > 0);
-        out.data[0] = {g.id, {g.wrGroupId, static_cast<SlotId>(++g.curAllocSlot)}, nullptr,
+        out.data[0] = {g.id, {g.wrGroupId, static_cast<SlotId>(++g.curAllocSlot)}, &image,
                        nullptr, 0};
         return {Status::OK(), 1, --remaining == 0};
     }
@@ -188,14 +210,16 @@ struct Bindings final : ResponseSlots {
     bool failBind{};
     std::vector<std::optional<CommandRecord>> pending{2 * kSlotsPerGroup};
     int withdrawals{};
-    Status Associate(SlotKey k, CommandRecord&& r) override
+    Status Associate(SlotKey k, CommandRecord&& r, QpDebit*& draft) override
     {
         if (failBind) { return {StatusCode::INVALID_ARGUMENT, {}}; }
         CHECK(!pending[k.wrGroupId * kSlotsPerGroup + k.slotId]);
         pending[k.wrGroupId * kSlotsPerGroup + k.slotId].emplace(std::move(r));
+        draft = &pending[k.wrGroupId * kSlotsPerGroup + k.slotId]->debit;
+        CHECK(!draft->pin);
         return Status::OK();
     }
-    CommandRecord Withdraw(SlotKey k) override { ++withdrawals; return Detach(k); }
+    CommandRecord WithdrawDraft(SlotKey k) override { ++withdrawals; return Detach(k); }
     CommandRecord Detach(SlotKey key)
     {
         auto& binding = pending[key.wrGroupId * kSlotsPerGroup + key.slotId];
@@ -208,6 +232,7 @@ struct Bindings final : ResponseSlots {
         for (auto& record : pending) {
             if (record) {
                 cm.ReleaseQPInflight(std::move(record->debit));
+                CHECK(cm.ReduceNodeWQE(10, 1).ok());
                 record.reset();
                 bm.ReleaseInflightWQE();
             }
@@ -223,7 +248,7 @@ void Exercise()
     Bindings bindings;
     IoLimits limits{};
     limits.batchIo = 16;
-    SendPipeline p(0, limits, cm, bm, bindings, dev);
+    SendPipeline p(0, limits, cm, bm, bindings, dev, cm);
     const PathRequest load{10, Command::Load, {}};
     const PathRequest probe{10, Command::KeepAlive, Probe{10, {41, 3}}};
     ResolvedIo one{};
@@ -288,17 +313,26 @@ void Exercise()
     }
     CHECK(submit().state == SubmitState::Grouped);
     CHECK(submit().state == SubmitState::Grouped);
-    CHECK(cm.inflight == 4 && bm.remaining == 2046);
+    CHECK(cm.inflight == 4 && bm.remaining == 2046 && cm.commands == 2 && !cm.sends);
+    const auto drafts = bindings.withdrawals;
+    CHECK(drafts == 3);
     bm.failSeal = true;
     auto failed = p.Flush(FlushReason::NoPackableIoAfterRound);
-    CHECK(bindings.withdrawals == 2);
-    CHECK(failed.state == FlushState::Reverted && failed.affected.size() == 2);
-    CHECK(cm.inflight == 0 && bm.remaining == 2048 && !bm.open && !dev.calls);
+    CHECK(bindings.withdrawals == drafts);
+    CHECK(failed.state == FlushState::Pending && failed.affected.empty());
+    CHECK(cm.inflight == 4 && bm.remaining == 2046 && bm.open && !dev.calls);
     bm.failSeal = false;
+    auto retried = p.Flush(FlushReason::NoPackableIoAfterRound);
+    CHECK(retried.state == FlushState::HandedOff && retried.affected.size() == 2);
+    CHECK(dev.calls == 1 && cm.sends == 2 && cm.commands == 2);
+    bindings.SimulateCompletion(cm, bm);
+    CHECK(!cm.inflight && bm.remaining == 2048 && !cm.commands);
+    dev.calls = 0;
 
     for (std::size_t i = 0; i < kSlotsPerGroup; ++i) {
         auto result = submit();
         CHECK(result.state == SubmitState::Grouped);
+        CHECK(bm.image.meta[2] == std::byte(cm.consumes % 128 == 0));
         if (i + 1 == kSlotsPerGroup) {
             CHECK(result.flush.state == FlushState::HandedOff);
             CHECK(result.flush.affected.size() == kSlotsPerGroup);
@@ -341,7 +375,7 @@ void Exercise()
     CHECK(dev.calls == 5 && cm.inflight == 4 && bm.remaining == 0);
     bindings.SimulateCompletion(cm, bm);
     CHECK(bm.remaining == 2 && cm.inflight == 0);
-    CHECK(bindings.withdrawals == 2 && pin.use_count() == idle);
+    CHECK(bindings.withdrawals == drafts && !cm.commands && pin.use_count() == idle);
 }
 }  // namespace
 

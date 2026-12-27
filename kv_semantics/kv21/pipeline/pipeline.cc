@@ -33,13 +33,15 @@ void ReserveNext(std::vector<T>& v)
 }  // namespace
 
 SendPipeline::SendPipeline(WorkerId worker, const IoLimits& opts, PathControl& paths,
-                           Buffers& buffers, ResponseSlots& slots, Provider& provider)
-    : state_(std::make_unique<State>(worker, opts, paths, buffers, slots, provider)) {}
+                           Buffers& buffers, ResponseSlots& slots, Provider& provider,
+                           NodeCredits& nodes)
+    : state_(std::make_unique<State>(worker, opts, paths, buffers, slots, provider, nodes)) {}
 
-SendPipeline::~SendPipeline()
+SendPipeline::~SendPipeline() = default;
+
+Availability SendPipeline::HasAvailableConnection(const PathRequest& request) const
 {
-    // The Worker normally flushes first. Never send in the destructor.
-    if (state_->curSGEGroup) { state_->RevertUnpublishedGroup(); }
+    return state_->paths.HasAvailableConnection(request);
 }
 
 BatchLimit SendPipeline::GetBatchLimit(const PathRequest& request)
@@ -117,26 +119,6 @@ Status SendPipeline::State::PrepareCommand(const SelectedPath& selected, const S
     return Status::OK();
 }
 
-void SendPipeline::State::UndoLast(Reservation& slot, QpDebit&& debit) noexcept
-{
-    buffers.Rollback(*curSGEGroup, {&slot, 1});
-    if (pending.empty()) { curSGEGroup.reset(); }
-    paths.ReleaseQPInflight(std::move(debit));
-}
-
-FlushReport SendPipeline::State::RevertUnpublishedGroup()
-{
-    for (const auto& slot : pending) {
-        auto record = bindings.Withdraw(slot.response);
-        paths.ReleaseQPInflight(std::move(record.debit));
-    }
-    buffers.Rollback(*curSGEGroup, {pending.data(), pending.size()});
-    pending.clear();
-    curSGEGroup.reset();
-    report.state = FlushState::Reverted;
-    return std::exchange(report, FlushReport{});
-}
-
 void SendPipeline::CancelSelection() noexcept
 {
     state_->selection.reset();
@@ -164,10 +146,6 @@ SubmitResult SendPipeline::SubmitBatch(const SubBatch& batch, const BatchRef& co
         return {SubmitState::RolledBack, {StatusCode::RESOURCE_BUSY, {}}, {}};
     }
 
-    QpDebit debit;
-    auto available = s.paths.ConsumeQPInflight(batch.request, path, batch.realIoNum,
-                                               std::chrono::steady_clock::now(), debit);
-    if (available != Availability::Ready) { return Unavailable(available); }
     SubmitResult out{};
     Reservation slot{};
     Allocation allocation{};
@@ -176,7 +154,6 @@ SubmitResult SendPipeline::SubmitBatch(const SubBatch& batch, const BatchRef& co
             s.buffers.Rollback(*s.curSGEGroup, {});
             s.curSGEGroup.reset();
         }
-        s.paths.ReleaseQPInflight(std::move(debit));
         out.state = SubmitState::RolledBack;
         out.status = std::move(failure);
         return std::move(out);
@@ -194,6 +171,9 @@ SubmitResult SendPipeline::SubmitBatch(const SubBatch& batch, const BatchRef& co
             if (allocation.exhaustedWqe && !allocation.allocated && !s.pending.empty() &&
                 allocation.status.code == StatusCode::IN_PROGRESS) {
                 out.priorFlush = Flush(FlushReason::InstanceWqeExhausted);
+                if (out.priorFlush.state == FlushState::Pending) {
+                    return reject(out.priorFlush.status);
+                }
                 // Flush moved the old report. Reserve before acquiring the next slot.
                 ReserveNext(s.report.affected);
                 if (batch.request.probe) { ReserveNext(s.report.probes); }
@@ -209,28 +189,39 @@ SubmitResult SendPipeline::SubmitBatch(const SubBatch& batch, const BatchRef& co
         return reject({StatusCode::RESOURCE_BUSY, {}});
     }
 
-    CommandRecord record{std::move(debit), batch.request.command, context, batch.request.probe};
+    // Allocate and encode before CM revalidates the exact selection. No producer
+    // releases an admitted debit, including when seal or AsyncSend fails.
+    CommandRecord record{{}, batch.request.command, context, batch.request.probe};
+    QpDebit* draft = nullptr;
     Status rc;
+    Availability available = Availability::Unknown;
     try {
-        const CommandMeta meta{slot.response.slotId, path.id, batch.realIoNum, record.debit.signaled};
+        const CommandMeta meta{slot.response.slotId, path.id, batch.realIoNum, false};
         rc = s.buffers.Encode(batch, meta, {s.resolved.data(), s.resolved.size()}, slot);
-        if (rc.ok()) { rc = s.bindings.Associate(slot.response, std::move(record)); }
+        if (rc.ok()) { rc = s.bindings.Associate(slot.response, std::move(record), draft); }
+        if (rc.ok() && draft) {
+            available = s.paths.ConsumeQPInflight(batch.request, path, batch.realIoNum,
+                                                  std::chrono::steady_clock::now(), *draft);
+        }
     } catch (const std::bad_alloc&) {
         rc = {StatusCode::RESOURCE_BUSY, {}};
     }
-    if (!rc.ok()) {
-        s.UndoLast(slot, std::move(record.debit));
-        out.state = SubmitState::RolledBack;
-        out.status = std::move(rc);
-        return out;
+    if (available != Availability::Ready) {
+        if (draft) { s.bindings.WithdrawDraft(slot.response); }
+        s.buffers.Rollback(*s.curSGEGroup, {&slot, 1});
+        if (s.pending.empty()) { s.curSGEGroup.reset(); }
+        if (!rc.ok()) { return reject(std::move(rc)); }
+        auto failure = Unavailable(available);
+        failure.priorFlush = std::move(out.priorFlush);
+        return failure;
     }
-    // No allocation between successful association and recording its rollback data.
-    context->timeoutPath = path.id;
-    s.pending.push_back(slot);
+    // Stable through publication. All report capacity was reserved before admission.
+    slot.send->meta[2] = std::byte(draft->signaled ? 1 : 0);
+    s.pending.push_back(path.id);
     s.report.affected.push_back(context);
     if (batch.request.probe) { s.report.probes.push_back(*batch.request.probe); }
     out.state = SubmitState::Grouped;
-    out.status = Status::OK();
+    out.status = s.nodes.AddNodeWQE(batch.request.node, 1);
     if (s.pending.size() == kSlotsPerGroup) {
         out.flush = Flush(FlushReason::GroupFull);
     } else if (allocation.exhaustedWqe) {
@@ -259,11 +250,11 @@ FlushReport SendPipeline::Flush(FlushReason reason)
         rc = {StatusCode::RESOURCE_BUSY, {}};
     }
     if (!rc.ok()) {
-        auto reverted = s.RevertUnpublishedGroup();
-        reverted.status = std::move(rc);
-        return reverted;
+        return {FlushState::Pending, std::move(rc), {}, {}};
     }
     // The provider owns even an immediate failure. Nothing in P can undo a published tail.
+    const auto sent = std::chrono::steady_clock::now();
+    for (auto path : s.pending) { s.paths.RecordSend(path, sent); }
     s.report.status = s.provider.AsyncSend(sealed, layout.mirrorAddr, layout.shareAddr);
     s.report.state = FlushState::HandedOff;
     s.pending.clear();

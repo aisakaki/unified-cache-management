@@ -8,8 +8,8 @@ namespace kv::v21 {
 
 struct SendPipeline::State {
     State(WorkerId id, const IoLimits& options, PathControl& cm, Buffers& bm,
-          ResponseSlots& slots, Provider& device)
-        : worker(id), limits(options), paths(cm), buffers(bm), bindings(slots), provider(device)
+          ResponseSlots& slots, Provider& device, NodeCredits& nc)
+        : worker(id), limits(options), paths(cm), buffers(bm), bindings(slots), provider(device), nodes(nc)
     {
         pending.reserve(kSlotsPerGroup);
     }
@@ -19,6 +19,7 @@ struct SendPipeline::State {
     Buffers& buffers;
     ResponseSlots& bindings;
     Provider& provider;
+    NodeCredits& nodes;
     // Only the corresponding WorkerLooper may query, submit, cancel or flush.
     struct Selection {
         PathRequest request;
@@ -27,13 +28,11 @@ struct SendPipeline::State {
     };
     std::optional<Selection> selection;
     std::optional<OpenGroup> curSGEGroup;  // Handle only. Buffers owns both groups.
-    std::vector<Reservation> pending;
+    std::vector<PathId> pending;
     FlushReport report;  // Reserve before taking each paired slot.
     std::vector<Buffer> regions;
     std::vector<MrUse> resolved;
     Status PrepareCommand(const SelectedPath&, const SubBatch&, const BatchRef&);
-    void UndoLast(Reservation&, QpDebit&&) noexcept;
-    FlushReport RevertUnpublishedGroup();
 };
 
 }  // namespace kv::v21
