@@ -17,6 +17,7 @@ struct BufferManager::State {
     std::atomic<std::size_t> availableInflightWQE;
     std::unique_ptr<std::atomic<std::uint64_t>[]> wrGroupBitmap;
     struct HostResponseGroup {
+        TimePoint sendTime{};  // Host clock retains the full epoch across wire wrap.
         std::atomic<bool> published{false};  // Allocation alone never makes slots visible.
     };
     std::unique_ptr<HostResponseGroup[]> responses;
@@ -27,7 +28,7 @@ struct BufferManager::State {
     Status ReleaseSGEGroup(WorkerId, GroupId);  // After safe head, before reusing.
     Status AllocateWRGroup(WRGroupId&);
     // Check physical capacity, shared offsets and representability before narrowing
-    // any IDs into metadata. No implicit extra groups or wraparound.
+    // any IDs into metadata. One extra group per Worker, with no extra credits.
     Status ValidateLayout(const IoLimits&) const;
 };
 

@@ -57,6 +57,7 @@ struct Memory final : Provider {
     Status Quiesce() override { std::abort(); }
     Status Shutdown() override { std::abort(); }
     Status CreateConnection(const ConnectionSpec&, NegotiatedPath&) override { std::abort(); }
+    Status RequestQPError(PathId) override { std::abort(); }
     Status DeleteConnection(ConnectionId) override { std::abort(); }
     Status PollQPEvent(QpEvent&) override { std::abort(); }
     Status RegisterRegions(Range<const MemoryRegion>, std::vector<RegisteredMemory>&,
@@ -71,15 +72,15 @@ void Exercise()
     BufferManager bm(memory);
     IoLimits cfg{};
     cfg.sendCores = cfg.workersPerCore = 1;
-    cfg.maxInflightWqe = 1024;
+    cfg.maxInflightWqe = 0;
     CHECK(!bm.Init(cfg).ok());
-    cfg.maxInflightWqe = 2048;
+    cfg.maxInflightWqe = 1024;
     memory.failSecond = true;
     CHECK(!bm.Init(cfg).ok() && memory.held == 0);
     memory.failSecond = false;
     CHECK(bm.Init(cfg).ok());
     const auto& l = bm.Layout();
-    CHECK(l.groupCount == 2 && l.wrGroupCount == 8 && l.responseOffset == 1024);
+    CHECK(l.groupCount == 2 && l.wrGroupCount == 8 && l.responseOffset == 4096);
     CHECK(memory.held == 2 && !bm.Init(cfg).ok());
     auto* ring = l.rings.at(0).host;
     CHECK(codec::LoadPosition(ring->head) == 1 && codec::LoadPosition(ring->tail) == 1);
@@ -148,20 +149,68 @@ void Exercise()
     CHECK(!bm.NextPublished(1, 2, cursor, view));
     CHECK(bm.NextPublished(0, 2, cursor, view) && view.id == 0 && view.slotNum == 1);
     CHECK(codec::LoadPosition(ring->tail) == 0);
-    CHECK(bm.AllocateSGEGroup(0, g).code == StatusCode::RESOURCE_BUSY);
+    CHECK(view.sendTime != TimePoint{});
+    const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+        view.sendTime.time_since_epoch()).count();
+    CHECK(codec::Get<std::uint16_t>(view.image->meta + 8) == static_cast<std::uint16_t>(stamp));
     CHECK(!bm.Shutdown().ok());
-    codec::StorePosition(ring->head, 0);
+    // Pre-fill head without publishing an ambiguous head == tail.
     CHECK(bm.AllocateSGEGroup(0, g).ok() && g.id == 1 && g.wrGroupId != view.id);
-    bm.Rollback(g, {});
+    Reservation next{};
+    CHECK(bm.AllocateSGEBuffer(g, {&next, 1}).allocated == 1);
+    std::atomic<bool> entered{false}, finished{false};
+    std::thread sealer([&] {
+        entered = true;
+        CHECK(bm.SealSGEGroup(g, sealed).ok());
+        finished = true;
+    });
+    while (!entered) { std::this_thread::yield(); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(!finished && codec::LoadPosition(ring->tail) == 0);
+    codec::StorePosition(ring->head, 0);
+    sealer.join();
+    CHECK(finished && codec::LoadPosition(ring->tail) == 1);
+    codec::StorePosition(ring->head, 1);
+    bm.MarkProcessed(next.response);
+    bm.ReleaseInflightWQE();
     bm.ReleaseInflightWQE();
     bm.MarkProcessed(slot.response);
     bm.MarkProcessed(slot.response);
     CHECK(!bm.ReleaseWRGroup(view.id).ok());
     memory.stopped = true;
+    CHECK(bm.ReleaseWRGroup(next.response.wrGroupId).ok());
     CHECK(bm.ReleaseWRGroup(view.id).ok() && !bm.IsReserved(slot.response));
     CHECK(!bm.ReleaseWRGroup(view.id).ok());
     CHECK(bm.Shutdown().ok() && memory.held == 0);
     CHECK(bm.Shutdown().ok());
+}
+
+void CreditBounds()
+{
+    Memory memory;
+    BufferManager bm(memory);
+    IoLimits cfg{};
+    cfg.sendCores = cfg.workersPerCore = 1;
+    cfg.maxInflightWqe = 2;
+    CHECK(bm.Init(cfg).ok());
+    OpenGroup g{};
+    CHECK(bm.AllocateSGEGroup(0, g).ok());
+    Reservation slots[3]{};
+    CHECK(bm.AllocateSGEBuffer(g, {slots, 3}).status.code == StatusCode::INVALID_ARGUMENT);
+    CHECK(bm.AllocateSGEBuffer(g, {slots, 1}).allocated == 1);
+    CHECK(bm.AllocateSGEBuffer(g, {slots + 1, 2}).status.code == StatusCode::INVALID_ARGUMENT);
+    CHECK(g.curAllocSlot == 0);
+    CHECK(bm.AllocateSGEBuffer(g, {slots + 1, 1}).exhaustedWqe);
+    bm.Rollback(g, {slots, 2});
+    CHECK(bm.Shutdown().ok());
+    cfg.workersPerCore = 3;
+    cfg.maxInflightWqe = 3073;
+    CHECK(bm.Init(cfg).ok());
+    const auto& layout = bm.Layout();
+    CHECK(layout.groupCount == 7 && layout.wrGroupCount == 28 && layout.rings.size() == 3);
+    CHECK(layout.rings[0].lastSGEGroupId == 6 && layout.rings[1].lastSGEGroupId == 4 &&
+          layout.rings[2].lastSGEGroupId == 5);
+    CHECK(bm.Shutdown().ok() && !memory.held);
 }
 
 void WaitForFullCredit()
@@ -214,4 +263,4 @@ void WaitForFullCredit()
 }
 }  // namespace
 
-int main() { Exercise(); WaitForFullCredit(); }
+int main() { Exercise(); CreditBounds(); WaitForFullCredit(); }

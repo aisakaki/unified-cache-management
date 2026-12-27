@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "detail.h"
 #include "kv21/codec.h"
+#include <algorithm>
 #include <limits>
 #include <new>
 #include <thread>
@@ -12,7 +13,9 @@ using codec::Get;
 using codec::Put;
 constexpr std::size_t kBitmapOffset = 16;  // Host lab WRGroup metadata.
 constexpr std::size_t kCountOffset = 4;
-constexpr std::size_t kResponsesOffset = 8;
+constexpr std::size_t kSendTimeOffset = 8;
+constexpr std::size_t kResponsesOffset = kBitmapOffset + kSlotsPerGroup / 8;
+static_assert(kResponsesOffset + sizeof(std::uint16_t) <= sizeof(WRGroup::meta));
 constexpr std::size_t kMaxSendGroups = (std::size_t{1} << 16) / kResponseRatio;
 Status Invalid(const char* reason) { return Status::Error(StatusCode::INVALID_ARGUMENT, reason); }
 Status Busy(const char* reason) { return Status::Error(StatusCode::RESOURCE_BUSY, reason); }
@@ -33,16 +36,14 @@ Status BufferManager::State::ValidateLayout(const IoLimits& opts) const
         return Invalid("invalid Worker count");
     }
     const auto workers = opts.sendCores * opts.workersPerCore;
-    const auto groups = Groups(opts.maxInflightWqe);
+    if (workers > 4096 / sizeof(RingProgress)) { return Invalid("ring overlaps response area"); }
+    const auto groups = Groups(opts.maxInflightWqe) + workers;
     if (groups > kMaxSendGroups || groups > maxSize / sizeof(SGEGroup)) {
         return Invalid("group ID does not fit wire metadata or allocation size");
     }
-    // No hidden reserve. With next(tail)==head denoting full, a one-group
+    // With next(tail)==head denoting full, a one-group
     // ring can never accept a first command. Reject rather than spin forever.
     if (workers > groups / 2) { return Invalid("each ring needs at least two groups"); }
-    if (opts.backend == Backend::CpuRoce && workers > 1024 / sizeof(RingProgress)) {
-        return Invalid("CPU ring overlaps WriteRspBuffer");
-    }
     return Status::OK();
 }
 
@@ -56,10 +57,9 @@ Status BufferManager::Init(const IoLimits& opts)
     if (!check.ok()) { return check; }
     const auto workers = opts.sendCores * opts.workersPerCore;
     auto& layout = s.layout;
-    layout.groupCount = Groups(opts.maxInflightWqe);
+    layout.groupCount = Groups(opts.maxInflightWqe) + workers;
     layout.wrGroupCount = layout.groupCount * kResponseRatio;
-    layout.responseOffset = opts.backend == Backend::CpuRoce
-        ? 1024 : ((workers * sizeof(RingProgress) + 1023) / 1024) * 1024;
+    layout.responseOffset = 4096;
     s.maxWqe = opts.maxInflightWqe;
     s.words = (layout.wrGroupCount + 63) / 64;
     auto fail = [&](Status cause) {
@@ -139,8 +139,9 @@ SGEGroup& BufferManager::State::Send(GroupId id) const noexcept
 
 Status BufferManager::State::ReleaseSGEGroup(WorkerId w, GroupId group)
 {
-    auto& ring = layout.rings[w];
-    if (group == codec::LoadPosition(ring.host->head)) { return Busy("waiting for consumer"); }
+    // The consumer has already finished head. It can be pre-filled, but cannot
+    // be published as the tail while that would make a nonempty ring look empty.
+    if (group % layout.rings.size() != w) { return Invalid("wrong ring owner"); }
     // Placement new starts the first lifetime as well as every later reuse.
     auto* raw = Bytes(layout.mirrorAddr.hostAddr) + group * sizeof(SGEGroup);
     ::new (raw) SGEGroup{};
@@ -184,9 +185,12 @@ Status BufferManager::AllocateSGEGroup(WorkerId w, OpenGroup& out)
     const auto tail = codec::LoadPosition(ring.host->tail);
     const GroupId group = tail == ring.lastSGEGroupId ? ring.firstSGEGroupId : tail + ring.stride;
     if (group > ring.lastSGEGroupId || group % ring.stride != w) { return Invalid("bad tail"); }
-    if (group == codec::LoadPosition(ring.host->head)) { return Busy("ring full"); }
     WRGroupId response{};
     auto rc = s.AllocateWRGroup(response);
+    while (rc.code == StatusCode::RESOURCE_BUSY) {
+        std::this_thread::yield();
+        rc = s.AllocateWRGroup(response);
+    }
     if (!rc.ok()) { return rc; }
     rc = s.ReleaseSGEGroup(w, group);
     if (!rc.ok()) {
@@ -241,6 +245,9 @@ Allocation BufferManager::AllocateSGEBuffer(OpenGroup& g, Range<Reservation> out
     const auto first = static_cast<std::size_t>(g.curAllocSlot + 1);
     const auto count = std::min(out.size, kSlotsPerGroup - first);
     if (!count) { return {Busy("group full"), 0, false}; }
+    if (first > s.maxWqe || count > s.maxWqe - first) {
+        return {Invalid("prefix exceeds WQE capacity while this group is open"), 0, false};
+    }
     bool exhausted = false;
     if (!s.ConsumeInflightWQE(count, first != 0, exhausted)) {
         return {{StatusCode::IN_PROGRESS, {}}, 0, true};
@@ -299,6 +306,15 @@ Status BufferManager::SealSGEGroup(OpenGroup& g, SealedGroup& out)
     const auto n = static_cast<std::size_t>(g.curAllocSlot + 1);
     // The producer must associate every slot with completion before sealing.
     auto& image = s.Send(g.id);
+    auto& ring = *s.layout.rings[g.worker].host;
+    while (codec::LoadPosition(ring.head) == g.id) {
+        std::this_thread::sleep_for(std::chrono::microseconds(1));
+    }
+    response.sendTime = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        response.sendTime.time_since_epoch());
+    Put(codec::Group(s.layout, g.wrGroupId).meta + kSendTimeOffset,
+        static_cast<std::uint16_t>(elapsed.count()));
     Put(image.meta + 2, std::uint16_t{1});
     out = {g.worker, g.id, g.wrGroupId, n, &image};
     s.open[g.worker].reset();
@@ -361,7 +377,8 @@ bool BufferManager::NextPublished(std::size_t scanner, std::size_t scanners,
         auto& wr = codec::Group(s.layout, group);
         cursor = group;
         view = {group, Get<std::uint16_t>(wr.meta + kCountOffset),
-                Get<std::uint16_t>(wr.meta + kResponsesOffset), &wr, wr.meta + kBitmapOffset};
+                Get<std::uint16_t>(wr.meta + kResponsesOffset), &wr, s.responses[group].sendTime,
+                wr.meta + kBitmapOffset};
         return true;
     }
     return false;
