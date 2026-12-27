@@ -17,7 +17,7 @@ Instance::Instance(std::unique_ptr<Provider> p, std::unique_ptr<LocalViewExchang
                    ReferenceOptions opts)
     : options_(std::move(opts)), provider_(std::move(p)), exchange_(std::move(exchange)),
       buffers_(Require(provider_)), connections_(*provider_,transport_),
-      responses_(connections_,buffers_), views_(routes_,exchange_.get()),
+      responses_(connections_,buffers_,transport_,*provider_), views_(routes_,exchange_.get()),
       scheduler_(*this,connections_,transport_,*provider_)
 {}
 Instance::~Instance()
@@ -26,11 +26,6 @@ Instance::~Instance()
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 KvClient& Instance::Client() noexcept { return scheduler_; }
-Status Instance::DisconnectTimedOut(const BatchRef& batch)
-{
-    if (!batch || !batch->timeoutPath) { return Invalid("no submitted timeout target"); }
-    return connections_.DisconnectTimedOut(*batch->timeoutPath);
-}
 Status Instance::GetSnapshotForTest(std::uint64_t epoch, SnapshotRef& out) const
 {
     return connections_.GetSnapshot(epoch,out);
@@ -57,8 +52,10 @@ Status Instance::PublishForTest(GlobalView view, GlobalEpoch epoch)
 
 Status Instance::Start(const KvClientConfig& cfg, SchedulerEvents& events)
 {
-    if (stage_ || cfg.transportConfigs.empty() || !options_.virtualNodes || !options_.scanners ||
-        options_.namespaces.empty()) return Invalid("invalid instance options");
+    if (stage_ || !options_.scanners || (!options_.view &&
+        (cfg.transportConfigs.empty() || !options_.virtualNodes || options_.namespaces.empty()))) {
+        return Invalid("invalid instance options");
+    }
     auto& limits = options_.limits;
     auto& links = options_.links;
     if (links.sources.empty()) {
@@ -73,19 +70,24 @@ Status Instance::Start(const KvClientConfig& cfg, SchedulerEvents& events)
     if (links.reconnectDelays.empty())
         for (int delay : {5,10,30,60}) links.reconnectDelays.emplace_back(delay);
     ViewConfig view{};
-    view.mode = ViewMode::Static;
-    view.role = ViewRole::Master;
-    view.virtualNodes = options_.virtualNodes;
-    for (auto& transport : cfg.transportConfigs) {
-        if (transport.endpoints.empty() || view.staticView.nodeViews.count(transport.nodeId))
-            return Invalid("empty endpoint or duplicate node");
-        NodeView node{};
-        node.nodeId = node.localId = transport.nodeId;
-        node.nodeType = Target::M900;
-        node.endpoints = transport.endpoints;
-        view.staticView.nodeViews.emplace(node.nodeId,node);
-        for (const auto& name : options_.namespaces)
-            view.staticView.kvnsViews[NamespaceId(name)].push_back(node.nodeId);
+    if (options_.view) {
+        view = *options_.view;
+        options_.virtualNodes = view.virtualNodes;
+    } else {
+        view.mode = ViewMode::Static;
+        view.role = ViewRole::Master;
+        view.virtualNodes = options_.virtualNodes;
+        for (auto& transport : cfg.transportConfigs) {
+            if (transport.endpoints.empty() || view.staticView.nodeViews.count(transport.nodeId))
+                return Invalid("empty endpoint or duplicate node");
+            NodeView node{};
+            node.nodeId = node.localId = transport.nodeId;
+            node.nodeType = Target::M900;
+            node.endpoints = transport.endpoints;
+            view.staticView.nodeViews.emplace(node.nodeId,node);
+            for (const auto& name : options_.namespaces)
+                view.staticView.kvnsViews[NamespaceId(name)].push_back(node.nodeId);
+        }
     }
     auto unwind = [&](Status error) {
         auto cleanup = Stop();
@@ -109,7 +111,7 @@ Status Instance::Start(const KvClientConfig& cfg, SchedulerEvents& events)
         senders.reserve(buffers_.Layout().rings.size());
         for (const auto& ring : buffers_.Layout().rings) {
             senders.push_back(std::make_unique<SendPipeline>(
-                ring.worker, limits, connections_, buffers_, responses_, *provider_));
+                ring.worker, limits, connections_, buffers_, responses_, *provider_, transport_));
         }
         status = transport_.Start(limits, events, std::move(senders));
         if (!status.ok()) return unwind(status);

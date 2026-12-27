@@ -50,7 +50,8 @@ struct Fixture {
     std::unique_ptr<Instance> instance;
     KvClient* client{};
     CpuProvider* cpu{};  // Borrowed only for the CPU recovery fixture.
-    explicit Fixture(ReferenceOptions options={},std::size_t nodes=2) : data(256*4096)
+    explicit Fixture(ReferenceOptions options={},std::size_t nodes=2,
+                     std::unique_ptr<LocalViewExchange> exchange={}) : data(256*4096)
     {
         std::unique_ptr<Provider> provider;
         if (options.limits.backend==Backend::NpuRoce) provider=std::make_unique<NpuProvider>(stats);
@@ -59,7 +60,7 @@ struct Fixture {
             cpu=model.get();
             provider=std::move(model);
         }
-        instance=std::make_unique<Instance>(std::move(provider),nullptr,options);
+        instance=std::make_unique<Instance>(std::move(provider),std::move(exchange),options);
         client=&instance->Client();
         Ok(client->Init(Config(nodes)));
         Ok(client->RegisterRegions({{MemoryType::HOST,reinterpret_cast<std::uintptr_t>(data.data()),data.size()}},mr));
@@ -115,7 +116,7 @@ void Merge()
     opts.limits.batchIo=32;
     opts.links.dataQps=1;
     opts.links.maxInflightIo=32;
-    opts.limits.subTaskTimeout=10000ms;
+    opts.limits.ioSendTimeout=10000ms;
     Fixture f(opts,1);
     SenderGate hold(f);
     auto submit=[&](std::size_t start,std::size_t count) {
@@ -153,7 +154,7 @@ void Boundary()
     opts.limits.batchIo=1;
     opts.links.dataQps=1;
     opts.links.maxInflightIo=2048;
-    opts.limits.subTaskTimeout=10000ms;
+    opts.limits.ioSendTimeout=10000ms;
     Fixture f(opts,1);
     std::vector<CacheKey> keys;
     for (int i=0;i<1025;++i) keys.push_back(Key(i));
@@ -181,7 +182,7 @@ void KeepAlive()
     f.Close();
     REQUIRE(f.stats->commands==f.stats->probes && !f.stats->failed);
 }
-void RoundTrip(Fixture& f,std::size_t count)
+void RoundTrip(Fixture& f,std::size_t count,GlobalEpoch expectedEpoch=0)
 {
     std::vector<KVBuffer> entries;
     for (std::size_t i=0; i<count; ++i) {
@@ -192,7 +193,7 @@ void RoundTrip(Fixture& f,std::size_t count)
     TaskId id;
     IoContext ctx{};
     Ok(f.client->StoreAsync("default",entries,id,ctx));
-    REQUIRE(ctx.epoch==0 && f.Wait(id).entryStatus.size()==count);
+    REQUIRE(ctx.epoch==expectedEpoch && f.Wait(id).entryStatus.size()==count);
     std::fill(f.data.begin(),f.data.end(),std::byte{});
     Ok(f.client->LoadAsync("default",entries,id,ctx));
     REQUIRE(f.Wait(id).entryStatus.size()==count);
@@ -257,6 +258,10 @@ void Flow()
     REQUIRE(f.stats->maxBatch==4 && f.stats->commands==10 && f.stats->groups==10);
     f.Close();
     opts.limits.maxInflightWqe=2048;
+    Fixture twoWorkers(opts,2);
+    RoundTrip(twoWorkers,17);
+    twoWorkers.Close();
+    opts.limits.maxInflightWqe=1024;  // One ring would have a single physical group.
     Instance small(std::make_unique<CpuProvider>(std::make_shared<LabControls>()),nullptr,opts);
     REQUIRE(small.Client().Init(Config(1)).code==StatusCode::INVALID_ARGUMENT);
 }
@@ -326,43 +331,199 @@ void Epoch()
     REQUIRE(!f.client->QueryAsync("default",{Key(5)},id,ctx).ok() && !id && f.stats->commands==count);
     f.Close();
 }
-void Timeout()
+struct LocalCopy final : LocalViewExchange {
+    SharedView source{};
+    Status Read(SharedView& out) override { out=source; return Status::OK(); }
+    Status Publish(const SharedView&) override { std::abort(); }
+};
+void SourceRoutes()
+{
+    for (auto target : {Target::M800,Target::M900}) {
+        auto exchange=std::make_unique<LocalCopy>();
+        exchange->source.globalEpoch=77;
+        NodeView node{};
+        node.nodeId=node.localId=10;
+        node.nodeType=target;
+        node.endpoints=Config(1).transportConfigs.front().endpoints;
+        exchange->source.view.nodeViews.emplace(10,node);
+        exchange->source.view.kvnsViews[NamespaceId("default")]={10};
+        ReferenceOptions opts;
+        opts.links.adminQp=false;
+        opts.links.dataQps=1;
+        opts.view.emplace();
+        opts.view->role=ViewRole::LocalSlaver;
+        opts.view->mode=ViewMode::Dynamic;
+        opts.view->refreshInterval=1min;
+        opts.view->refreshTimeout=5min;
+        opts.view->virtualNodes=20;
+        Fixture f(opts,0,std::move(exchange));
+        RoundTrip(f,17,77);
+        TaskId id;
+        IoContext ctx{};
+        Ok(f.client->QueryAsync("default",{Key(3),Key(99)},id,ctx));
+        auto result=f.Wait(id);
+        REQUIRE(ctx.epoch==77 && result.queryResult &&
+                result.queryResult->exists==std::vector<std::uint8_t>({1,0}));
+        Ok(f.client->DeleteAsync("default",{Key(3)},id,ctx));
+        f.Wait(id);
+        f.Close();
+    }
+}
+void ErrorWindow()
 {
     ReferenceOptions opts;
-    opts.limits.subTaskTimeout=250ms;
+    opts.limits.ioSendTimeout=40ms;
+    opts.links.reconnectDelays={1s};
     Fixture f(opts,1);
-    SenderGate hold(f);
+    f.stats->failConnect=10;
+    SnapshotRef old;
+    Ok(f.instance->GetSnapshotForTest(kInvalidEpoch,old));
+    auto next=old->view;
+    next.nodeViews.at(10).endpoints.front().port++;
+    const auto submitted=std::chrono::steady_clock::now();
+    Ok(f.instance->PublishForTest(next,52));
+    Await([&] {
+        SnapshotRef current;
+        return f.instance->GetSnapshotForTest(52,current).ok();
+    });
+    REQUIRE(std::chrono::steady_clock::now()-submitted>=950ms);
     TaskId id;
     IoContext ctx{};
+    const auto begin=std::chrono::steady_clock::now();
+    Ok(f.client->QueryAsync("default",{Key(1),Key(2)},id,ctx));
     TaskResult result;
-    Ok(f.client->StoreAsync("default",{f.Item(1,0)},id,ctx));
-    Await([&]{return f.stats->senderPaused==1;});
-    REQUIRE(f.client->Wait(id,1,result).code==StatusCode::TIMEOUT);
-    REQUIRE(f.client->UnregisterRegions(f.mr).code==StatusCode::RESOURCE_BUSY);
-    REQUIRE(f.client->Wait(id,1,result).code==StatusCode::TASK_NOT_FOUND);
-    Await([&]{return f.stats->disconnects>0;});
-    REQUIRE(f.stats->responses==0 && f.client->UnregisterRegions(f.mr).code==StatusCode::RESOURCE_BUSY);
-    f.stats->pauseSender=false;
-    Await([&]{return f.stats->responses==1;});
-    REQUIRE(f.stats->disconnects && f.stats->responses==1);
-    // The user-visible ID is gone. Only successful deregistration proves the scheduler released its pin.
-    for(int i=0;i<3000;++i) {
-        auto status=f.client->UnregisterRegions(f.mr);
-        if(status.ok()) {
-            Ok(f.client->Shutdown());
-            REQUIRE(!f.stats->writers && !f.stats->allocated);
-            return;
-        }
-        REQUIRE(status.code==StatusCode::RESOURCE_BUSY);
-        std::this_thread::sleep_for(1ms);
+    REQUIRE(f.client->Wait(id,1500,result).code==StatusCode::TIMEOUT);
+    REQUIRE(ctx.epoch==52 && std::chrono::steady_clock::now()-begin>=40ms);
+    REQUIRE(result.entryStatus.size()==2 && result.entryStatus[0].code==StatusCode::TIMEOUT &&
+            result.entryStatus[1].code==StatusCode::TIMEOUT);
+    REQUIRE(!f.stats->groups && !f.stats->commands && !f.stats->qpErrorRequests);
+    f.stats->failConnect=0;
+    Await([&]{return f.stats->connections==1;});
+    RoundTrip(f,1,52);
+    f.Close();
+}
+void OneWqe()
+{
+    for (auto backend : {Backend::CpuRoce, Backend::NpuRoce}) {
+        ReferenceOptions opts;
+        opts.limits.backend=backend;
+        opts.limits.workersPerCore=1;
+        opts.limits.maxInflightWqe=1;
+        opts.limits.ioSendTimeout=5ms;
+        opts.limits.batchIo=1;
+        Fixture f(opts,1);
+        SenderGate gate(f);
+        TaskId id;
+        IoContext ctx{};
+        Ok(f.client->StoreAsync("default",{f.Item(0,0),f.Item(1,1)},id,ctx));
+        Await([&]{return f.stats->senderPaused>0;});
+        std::this_thread::sleep_for(25ms);
+        REQUIRE(!f.client->Check(id) && !f.stats->responses && !f.stats->qpErrorRequests);
+        f.stats->pauseSender=false;
+        REQUIRE(f.Wait(id).entryStatus.size()==2);
+        RoundTrip(f,17);
+        REQUIRE(f.stats->groups==36 && f.stats->commands==36 && f.stats->ios==36);
+        REQUIRE(!f.stats->failed && !f.stats->qpErrorRequests);
+        f.Close();
     }
-    throw std::runtime_error("MR never became releasable");
+}
+void NodePressure()
+{
+    for (int cap : {1, -1}) {
+        ReferenceOptions opts;
+        opts.limits.maxInflightNode=cap;
+        opts.limits.ioSendTimeout=5ms;
+        opts.links.dataQps=1;
+        opts.links.maxInflightIo=4;
+        opts.scanners=2;
+        Fixture f(opts,4);
+        SenderGate gate(f);
+        TaskId id;
+        IoContext ctx{};
+        std::vector<KVBuffer> items;
+        for (int i=0;i<64;++i) items.push_back(f.Item(i,i));
+        Ok(f.client->StoreAsync("default",items,id,ctx));
+        Await([&]{return f.stats->senderPaused>0;});
+        std::this_thread::sleep_for(40ms);
+        REQUIRE(!f.client->Check(id) && !f.stats->qpErrorRequests);
+        f.stats->pauseSender=false;
+        REQUIRE(f.Wait(id).entryStatus.size()==64);
+        RoundTrip(f,64);
+        REQUIRE(f.stats->ios==192 && !f.stats->failed && !f.stats->qpErrorRequests);
+        f.Close();
+    }
+}
+void Timeout()
+{
+    for (auto backend : {Backend::CpuRoce, Backend::NpuRoce}) {
+        ReferenceOptions opts;
+        opts.limits.backend=backend;
+        opts.limits.ioSendTimeout=15ms;
+        opts.links.dataQps=2;
+        Fixture f(opts,1);
+        f.stats->holdResponseAt=1;
+        TaskId id;
+        IoContext ctx{};
+        TaskResult result;
+        const auto begin=std::chrono::steady_clock::now();
+        Ok(f.client->StoreAsync("default",{f.Item(1,0)},id,ctx));
+        Await([&]{return f.stats->heldResponses==1;});
+        REQUIRE(f.client->UnregisterRegions(f.mr).code==StatusCode::RESOURCE_BUSY);
+        std::this_thread::sleep_for(50ms);
+        REQUIRE(!f.stats->qpErrorRequests && !f.stats->responses && !f.client->Check(id));
+        if (backend==Backend::CpuRoce) {
+            REQUIRE(f.client->Wait(id,1,result).code==StatusCode::TIMEOUT);
+            REQUIRE(f.client->Wait(id,1,result).code==StatusCode::TASK_NOT_FOUND);
+            REQUIRE(f.client->UnregisterRegions(f.mr).code==StatusCode::RESOURCE_BUSY);
+        } else {
+            REQUIRE(f.client->Wait(id,0,result).code==StatusCode::CONNECTION_ERROR);
+            REQUIRE(result.entryStatus.size()==1 &&
+                    result.entryStatus[0].code==StatusCode::CONNECTION_ERROR);
+        }
+        Await([&]{return f.stats->responses==1 && !f.stats->heldResponses && !f.stats->writers;});
+        REQUIRE(std::chrono::steady_clock::now()-begin>=1s);
+        REQUIRE(f.stats->qpErrorRequests==1 && f.stats->flushed==1 &&
+                f.stats->failed==1 && f.stats->errorCQEs>=1);
+        // The other active data QP can still serve IO. The timed-out slot must not alias it.
+        RoundTrip(f,1);
+        REQUIRE(f.stats->commands==3 && f.stats->failed==1);
+        f.Close();
+    }
+}
+void RetireWithMissingReply()
+{
+    Fixture f({},1);
+    f.stats->holdResponseAt=1;
+    TaskId id;
+    IoContext ctx{};
+    Ok(f.client->StoreAsync("default",{f.Item(2,0)},id,ctx));
+    Await([&]{return f.stats->heldResponses==1;});
+    SnapshotRef old;
+    Ok(f.instance->GetSnapshotForTest(kInvalidEpoch,old));
+    auto view=old->view;
+    view.nodeViews.at(10).endpoints.front().port++;
+    Ok(f.instance->PublishForTest(view,51));
+    Await([&]{
+        SnapshotRef current;
+        return f.instance->GetSnapshotForTest(51,current).ok();
+    });
+    REQUIRE(!f.stats->disconnects && f.stats->heldResponses==1);
+    TaskResult result;
+    const auto status=f.client->Wait(id,3000,result);
+    std::cout << "retire status=" << static_cast<int>(status.code)
+              << " held=" << f.stats->heldResponses << " requests=" << f.stats->qpErrorRequests
+              << " flushed=" << f.stats->flushed << std::endl;
+    REQUIRE(status.code==StatusCode::CONNECTION_ERROR);
+    Await([&]{return f.stats->disconnects>=1;});
+    REQUIRE(f.stats->qpErrorRequests==1 && !f.stats->heldResponses && f.stats->flushed==1);
+    RoundTrip(f,1,51);
+    f.Close();
 }
 void Recovery()
 {
     ReferenceOptions opts;
     opts.links.dataQps=1;
-    opts.limits.pathRetryLimit=10000;  // Allow the CM to finish installing the new handshake.
+    opts.limits.ioSendTimeout=10000ms;  // Allow the CM to finish installing the new handshake.
     Fixture f(opts,1);
     RoundTrip(f,1);
     auto original=f.stats->lastCreated.load();
@@ -478,9 +639,14 @@ int main(int argc,char** argv)
     try {
         if(name=="minimal" || name=="crud") Basic(name=="minimal");
         else if(name=="concurrent") Concurrent();
+        else if(name=="sources") SourceRoutes();
+        else if(name=="errorwindow") ErrorWindow();
+        else if(name=="onewqe") OneWqe();
+        else if(name=="nodepressure") NodePressure();
         else if(name=="flow") Flow();
         else if(name=="faults") Faults();
         else if(name=="epoch") Epoch();
+        else if(name=="retire") RetireWithMissingReply();
         else if(name=="timeout") Timeout();
         else if(name=="npu") Npu();
         else if(name=="merge") Merge();

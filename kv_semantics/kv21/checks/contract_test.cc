@@ -15,6 +15,7 @@ public:
 };
 class BlockedSender final : public BatchSender {
 public:
+    Availability HasAvailableConnection(const PathRequest&) const override { return Availability::NoCredit; }
     BatchLimit GetBatchLimit(const PathRequest&) override
     {
         return {Availability::NoCredit, 0, std::nullopt};
@@ -26,7 +27,7 @@ public:
     }
     FlushReport Flush(FlushReason) override
     {
-        return {FlushState::Reverted, Status::Error(StatusCode::IO_ERROR, "injected"), {}, {}};
+        return {FlushState::Pending, Status::Error(StatusCode::IO_ERROR, "injected"), {}, {}};
     }
 };
 }  // namespace
@@ -48,12 +49,17 @@ int main()
     if (snapshots.GetSnapshot(41, out).code != StatusCode::NOT_FOUND || out) { return 1; }
     BlockedSender blocked;
     BatchSender& port = blocked;
+    IoLimits limits{};
+    if (limits.maxInflightNode != 32 || limits.ioSendTimeout != std::chrono::milliseconds(1000)) {
+        return 8;
+    }
+    if (port.HasAvailableConnection({10, Command::Load, {}}) != Availability::NoCredit) { return 9; }
     const auto limit = port.GetBatchLimit({10, Command::Load, std::nullopt});
     if (limit.availability != Availability::NoCredit || limit.limit != 0) { return 2; }
     if (port.SubmitBatch({}, {}).state != SubmitState::NoCredit) { return 3; }
     for (auto reason : {FlushReason::GroupFull, FlushReason::NoPackableIoAfterRound,
                         FlushReason::InstanceWqeExhausted}) {
-        if (port.Flush(reason).state != FlushState::Reverted) { return 4; }
+        if (port.Flush(reason).state != FlushState::Pending) { return 4; }
     }
 
     // Two independent readers must be able to retain one result after slot detachment.

@@ -8,15 +8,20 @@ namespace kv::v21 {
 static_assert(std::is_convertible_v<Scheduler*, KvClient*>);
 static_assert(std::is_convertible_v<ConnectionManager*, SnapshotSource*>);
 static_assert(std::is_convertible_v<Worker*, ViewListener*>);
+static_assert(std::is_convertible_v<Worker*, NodeCredits*>);
+static_assert(std::is_signed_v<decltype(IoLimits::maxInflightNode)>);
+static_assert(std::is_same_v<decltype(ResponseView::sendTime), TimePoint>);
+static_assert(std::is_same_v<decltype(&Provider::RequestQPError), Status (Provider::*)(PathId)>);
+static_assert(!std::is_abstract_v<Worker> && !std::is_abstract_v<ConnectionManager>);
 static_assert(!std::is_convertible_v<BufferManager*, ResponseSlots*>);
 static_assert(std::is_convertible_v<BufferManager*, Buffers*>);
 static_assert(std::is_convertible_v<WriteRspLooper*, ResponseSlots*>);
 static_assert(!std::is_abstract_v<WriteRspLooper> && !std::is_abstract_v<SendPipeline>);
 static_assert(std::is_convertible_v<Router::Builder*, RouteBuilder*>);
 static_assert(std::is_constructible_v<ConnectionManager, Provider&, Worker&>);
-static_assert(std::is_constructible_v<WriteRspLooper, ConnectionManager&, BufferManager&>);
+static_assert(std::is_constructible_v<WriteRspLooper, ConnectionManager&, BufferManager&, Worker&, Provider&>);
 static_assert(std::is_constructible_v<SendPipeline, WorkerId, const IoLimits&, ConnectionManager&,
-                                      BufferManager&, WriteRspLooper&, Provider&>);
+                                      BufferManager&, WriteRspLooper&, Provider&, Worker&>);
 static_assert(std::is_constructible_v<Scheduler, InstanceServices&, ConnectionManager&, Worker&, Provider&>);
 static_assert(std::is_constructible_v<ViewManager, Router::Builder&, LocalViewExchange*>);
 static_assert(std::is_convertible_v<SendPipeline*, BatchSender*>);
@@ -51,8 +56,8 @@ static_assert(std::is_same_v<decltype(&BatchSender::SubmitBatch),
 static_assert(std::is_same_v<decltype(&BatchSender::CancelSelection),
                              void (BatchSender::*)() noexcept>);
 static_assert(std::is_same_v<decltype(&ResponseSlots::Associate),
-                             Status (ResponseSlots::*)(SlotKey, CommandRecord&&)>);
-static_assert(std::is_same_v<decltype(std::declval<ResponseSlots&>().Withdraw({})), CommandRecord>);
+                             Status (ResponseSlots::*)(SlotKey, CommandRecord&&, QpDebit*&)>);
+static_assert(std::is_same_v<decltype(std::declval<ResponseSlots&>().WithdrawDraft({})), CommandRecord>);
 static_assert(std::is_same_v<decltype(&Buffers::IsReserved), bool (Buffers::*)(SlotKey) const>);
 template<class T, class = void>
 struct ExposesPath : std::false_type {};

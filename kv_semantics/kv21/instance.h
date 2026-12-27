@@ -15,11 +15,13 @@ namespace kv::v21 {
 
 // Explicit laboratory fixtures, independent from production config parsing.
 struct ReferenceOptions {
-    IoLimits limits{1,2,16,8192,Backend::CpuRoce,-1,std::chrono::milliseconds(2000),3,{}};
+    IoLimits limits{1,2,16,8192,Backend::CpuRoce,-1,std::chrono::milliseconds(1000),32,{}};
     ConnectionOptions links{};
     std::size_t scanners{1};
     std::size_t virtualNodes{20};
     std::vector<std::string> namespaces{"default"};
+    // Optional full view settings for mixed node types or the injected local exchange.
+    std::optional<ViewConfig> view;
 };
 // Optional composition root. No change to CreateKvClient or the production vtable.
 // CM borrows transport for probes. Stop the Worker-owned pipelines before
@@ -36,7 +38,6 @@ public:
 private:
     Status Start(const KvClientConfig&, SchedulerEvents&) override;
     Status Stop() override;
-    Status DisconnectTimedOut(const BatchRef&) override;
     ReferenceOptions options_;
     unsigned stage_{};
     std::mutex publication_;
