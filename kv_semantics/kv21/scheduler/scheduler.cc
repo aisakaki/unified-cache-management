@@ -305,7 +305,9 @@ bool Scheduler::State::Retire(const TaskRef& task)
     if (!task || !task->dispatchClosed) return false;
     for (const auto& sub : task->subTasks) {
         std::lock_guard<std::mutex> progress(sub->progressLock);
-        if (!sub->registrationClosed) return false;
+        // A deferred child remains pinned by its node queue and completion
+        // tracker. It no longer blocks ready nodes behind this Task.
+        if (!sub->registrationClosed && !sub->deferredError) return false;
     }
     std::lock_guard<std::mutex> q(queueLock);
     if (sendTasks.empty() || sendTasks.front() != task) return false;
@@ -313,10 +315,6 @@ bool Scheduler::State::Retire(const TaskRef& task)
     return true;
 }
 bool Scheduler::TryRetireHead(const TaskRef& task) { return state_->Retire(task); }
-Status Scheduler::DisconnectTimedOut(const BatchRef& batch)
-{
-    return state_->services.DisconnectTimedOut(batch);
-}
 void Scheduler::CompleteSubTask(SubTaskRef ref) { state_->Complete(std::move(ref)); }
 
 void Scheduler::State::Complete(SubTaskRef ref)
@@ -356,8 +354,6 @@ void Scheduler::State::FinalizeTask(const TaskRef& task)
                     result.status = {result.entryStatus.front().code,{}};
                 } else result.status = {Code::PARTIAL_FAILED,{}};
             }
-            for (const auto& sub : task->subTasks)
-                if (sub->timedOut) result.status = {Code::TIMEOUT,{}};
             if (result.queryResult) {
                 auto& qr = *result.queryResult;
                 qr.matchedKeyCount = 0;

@@ -15,9 +15,10 @@ struct Routing : Routes {
 struct Stub : InstanceServices, SnapshotSource, TransportIngress {
     SchedulerEvents* events{};
     bool partial{};
+    std::atomic<bool> defer{false};
+    std::promise<TaskRef> deferred;
     std::atomic<int> dispatches{};
     Status Start(const KvClientConfig&,SchedulerEvents& sink) override {events=&sink;return Status::OK();}
-    Status DisconnectTimedOut(const BatchRef&) override {return {StatusCode::UNSUPPORTED,{}};}
     Status Stop() override {events=nullptr;return Status::OK();}
     Status GetSnapshot(std::uint64_t epoch,SnapshotRef& out) const override
     {
@@ -32,6 +33,13 @@ struct Stub : InstanceServices, SnapshotSource, TransportIngress {
     {
         ++dispatches;
         assert(events->FrontSendTask()==t);
+        if (defer.exchange(false)) {
+            assert(results.size==1);
+            results.data[0].status=Status::OK();
+            t->subTasks[0]->deferredError=true;
+            deferred.set_value(t);
+            return Status::OK();
+        }
         for(std::size_t i=results.size;i--;) {
             if (partial && i==1) {results.data[i].status={StatusCode::IO_ERROR,{}};continue;}
             auto& sub=*t->subTasks[i];
@@ -56,6 +64,7 @@ struct Memory : Provider {
     Status Shutdown() override {return Unsupported();}
     Status CreateConnection(const ConnectionSpec&,NegotiatedPath&) override {return Unsupported();}
     Status DeleteConnection(ConnectionId) override {return Unsupported();}
+    Status RequestQPError(PathId) override {return Unsupported();}
     Status PollQPEvent(QpEvent&) override {return Unsupported();}
     Status CheckWritersStopped(WRGroupId) const override {return Unsupported();}
     Status Malloc(std::size_t,MemType,MemAddr&) override {return Unsupported();}
@@ -126,5 +135,17 @@ int main()
     assert(c.DeleteAsync("tenant",keys,id,ctx).ok() && c.Wait(id,0,result).ok());
     assert(c.UnregisterRegions(registered).ok());
     assert(!c.StoreAsync("tenant",{entry},id,ctx).ok());
+    // Deferred ErrorTask children leave the FIFO but stay queryable until settled.
+    auto deferred=stub.deferred.get_future();
+    stub.defer=true;
+    TaskId first{};
+    assert(c.DeleteAsync("tenant",{keys.front()},first,ctx).ok());
+    auto task=deferred.get();
+    assert(c.DeleteAsync("tenant",keys,id,ctx).ok() && c.Wait(id,0,result).ok());
+    assert(!c.Check(first) && task->remaining==1);
+    task->result.entryStatus.front()={StatusCode::TIMEOUT,{}};
+    task->subTasks[0]->registrationClosed=true;
+    stub.events->CompleteSubTask({task,0});
+    assert(c.Wait(first,0,result).code==StatusCode::TIMEOUT);
     assert(c.Shutdown().ok());
 }

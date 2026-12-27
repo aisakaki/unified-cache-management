@@ -14,7 +14,6 @@ public:
     virtual ~InstanceServices() = default;
     virtual Status Start(const KvClientConfig&, SchedulerEvents&) = 0;
     virtual Status Stop() = 0;
-    virtual Status DisconnectTimedOut(const BatchRef&) = 0;
 };
 class Scheduler final : public KvClient, public SchedulerEvents {
 public:
@@ -42,7 +41,6 @@ public:
     TaskRef FrontSendTask() const override;
     bool TryRetireHead(const TaskRef&) override;
     void CompleteSubTask(SubTaskRef) override;
-    Status DisconnectTimedOut(const BatchRef&) override;
 
 private:
     struct State;
