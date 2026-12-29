@@ -5,13 +5,17 @@
 // CompletionLooper uses each completed batch slice to restore results to Task input order.
 
 #include "kvclient/tasks.h"
+#include "loop_signal.h"
 
 namespace kvclient {
 
 class Scheduler;
 
 struct CompletionLooper {
+    explicit CompletionLooper(Scheduler& owner) : scheduler(owner) {}
     Scheduler& scheduler;
+    LoopSignal signal;
+    std::atomic<bool> stopping{false};
 
     // Call scheduler.GetTasksForCompletion(tasks) each pass. Scheduler copies TaskRefs from
     // records under registryLock, so Tasks remain visible after leaving sendTasks.

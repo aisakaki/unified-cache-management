@@ -5,10 +5,12 @@
 // Response scanners use the group and slot bitmaps to find outstanding commands. Each settled
 // command returns the original QP IO count and one WQE each to the Node and instance.
 
-#include "write_rsp_looper.h"
-#include "kvclient/wire.h"
+#include <deque>
 #include <thread>
 #include <vector>
+#include "kvclient/wire.h"
+#include "loop_signal.h"
+#include "write_rsp_looper.h"
 
 namespace kvclient {
 
@@ -23,6 +25,8 @@ struct WriteRspLooperImpl {
     std::vector<BatchRef> bindings;
     std::vector<std::int64_t> curWRGroupId;  // One cursor per scanner, initially -1.
     std::vector<std::thread> scanners;
+    std::deque<LoopSignal> signals;
+    std::atomic<bool> stopping{false};
     WriteRspLooper::RetryBusy retryBusy{};
     // Scan valid slots in this partition. Release a WRGroup only when all slots have settled and
     // are safe to reuse.

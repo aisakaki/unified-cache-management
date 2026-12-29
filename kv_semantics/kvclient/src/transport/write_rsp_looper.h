@@ -31,6 +31,8 @@ public:
     // Associate a business command with (wrGroupId, slotId) before submission. KeepAlive needs
     // no batch context.
     Status Bind(SlotKey, const BatchRef&);
+    // Wake the scanner assigned to this newly published response group.
+    void NotifySend(WRGroupId);
 
 private:
     std::unique_ptr<WriteRspLooperImpl> impl_;
