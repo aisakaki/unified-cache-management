@@ -1,5 +1,87 @@
 # KVClient 模块测试
 
+在仓库根目录运行。需要 Linux、CMake 3.18 及以上版本、C++17 和 POSIX 线程。
+每个构建目录生成一份 16 字节 Key SDK。切换模块时请使用单独的构建目录。
+
+```sh
+src=kv_semantics/kvclient
+cmake -S "$src" -B build/worker -DKVCLIENT_MODULE=worker -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/worker -j8
+(cd build/worker && ctest --output-on-failure)
+
+cmake -S "$src" -B build/kvclient -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/kvclient -j8
+(cd build/kvclient && ctest -L '^ut$' --output-on-failure)
+(cd build/kvclient && ctest -L '^(link_test|contract_test)$' --output-on-failure)
+(cd build/kvclient && ctest --output-on-failure)
+```
+
+- `kvclient_<module>_ut` 直接编入该模块的实现。单测检查真实行为、边界和失败路径。
+- `kvclient_<module>_link_test` 通过真实入口检查调用约定及依赖交互。另有全桩 `kvclient_sdk_stub_link_test`，验证不链接生产库也可构造 SDK、转发请求和销毁。
+- `contract_test` 通过虚基类逐一调用 Provider 的 11 个操作。硬件桩不会连接设备、分配通信内存或接受业务 IO。事件等待有界，避免空闲时卡住退出流程。
+- `KVCLIENT_MODULE=transport` 同时构建 Worker、Pipeline、Completion。单跑一个模块可以用 `ctest -L '^worker$'` 这样的精确标签。
+- `BUILD_TESTING=OFF` 排除桩和可执行测试。默认的 `all` 还保留独立的静态契约和头文件检查。
+
+## 验证清单
+
+| 模块 | 主要行为 |
+| --- | --- |
+| [common](common_ut.cc) | 16 字节二进制 Key、固定哈希向量、三种引擎、分节配置、相对路径、源地址、非法参数和解析失败时保持原值 |
+| [view](view_ut.cc) | 监听者顺序、视图差分、静态和动态源、异常与旧版本、交换副本、文件读写 |
+| [router](router_ut.cc) | 固定路由向量、环尾回绕、缺失成员表、未知命名空间、显式 KVNS ID 0、非法输入 |
+| [connection](connection_ut.cc) | 建链协商、版本淘汰、Admin 隔离、扣还额度、Draining、回收、取消重连和事件线程退出 |
+| [scheduler](scheduler_ut.cc) | 出队时选图、按 Node 切分、前置回调、并发提交、超时消费、BUSY 终态和结果顺序 |
+| [buffer](buffer_ut.cc) | 布局、部分申请失败、MTU、编解码、信号位、发送环、响应位图、乱序回收及额度 |
+| [pipeline](pipeline_ut.cc) | 选路与额度、发送前校验、绑定失败、保活、WQE 耗尽时封组及重复 Flush |
+| [worker](worker_ut.cc) | 真实循环、队首遍历、跨任务合批、切片反查、错误超时、重扫及保活 |
+| [transport](transport_ut.cc) | 生命周期、按 Worker 分发、部分非法任务拒收、视图撤销、Node 等待及提前封组 |
+| [completion](completion_ut.cc) | 命令槽绑定、QP 超时置错、保活结算、回收一次、乱序切片和整子任务错误优先级 |
+| [instance](instance_ut.cc) | 启动回滚、并发启停、注册转发及返回值、重启和重复停机 |
+| [fake](fake_ut.cc) | 内存、环合法性、线程启动失败清理、MR 批量一致性、协商、QP 错误、事件去重 |
+| [CPU Provider](cpu_ut.cc) | 真实 BufferManager 和 CPU 发送及轮询线程、握手边界、两端口的 MR 选择、失败清理与重启 |
+| [Buffer 编解码](buffer_codec_ut.cc) / [协议比对](buffer_protocol_ut.cc) | 独立字节样例检查 SQE、CQE、位图和逐项失败，另用协议请求逐字节核对 731 条 SQE |
+| [verbs 驱动](verbs_device_driver_ut.cc) / [真实库](verbs_device_ut.cc) | 启用硬件构建时运行。前者替换 verbs C 接口验证驱动行为，后者链接真实库验证无匹配设备的返回值 |
+| [cpu](cpu_contract_test.cc) / [npu](npu_contract_test.cc) | 具体类的 Host 链接桩、虚接口、析构和 AIV 空输入入口。此项不证明真机行为 |
+
+## 端到端回归
+
+完整构建后，在仓库根目录运行以下命令。第一条运行默认用例。后两条分别加长并发验证，
+以及等待两次真实的视图刷新。运行长用例时请预留至少三分钟。
+
+```sh
+build=build/kvclient-roce
+ctest --test-dir "$build" -L '^qualification$' --output-on-failure
+"$build/kvclient_qualification_sdk" 512
+timeout -k 5s 220s "$build/kvclient_qualification_control" --live
+```
+
+- [SDK 并发](qualification_sdk.cc) 用四个线程共享一个实例，校验 namespace 隔离、混合读写删查、
+  乱序取结果、结果未取时继续提交、超时消费和停机排空。参数指定轮数，默认 4。
+- [控制面](qualification_control.cc) 校验多源视图、主备切换和跨进程共享。
+  `--live` 额外覆盖源损坏、恢复、版本固定和淘汰。使用临时文件与独立共享区。
+- [故障注入](qualification_faults.cc) 复用本地盘框桩，覆盖已发未回、BUSY 重发期间的等待超时和关停排空、SQ 信号、
+  CID 回绕、健康数据 QP 继续服务，以及专用管理或数据通路丢失后的重建。
+- [规模用例](qualification_scale.cc) 在 FakeProvider 上建立 800 和 200 个逻辑节点，
+  每节点 8 个数据 QP。单任务读取 81920 项，核对全部数据和连接回收。
+  该用例串行运行。硬件队列容量与性能需要在目标设备上单独测量。
+
+## 替换依赖
+
+[modules.cmake](modules.cmake) 中每个模块通过 `REAL` 声明真实源文件，通过 `STUBS` 选择
+[桩](stubs/)的文件名，省略扩展名。每个符号只链接一份强定义。测试目标不链接
+`libkvclient.a`，桩也不会进入该库。测试使用生产头文件。个别桩有精简的私有 Impl，测试只通过
+对应模块的公开声明调用它，避免混用不同的 Impl 定义。
+
+例如 Worker 单测使用真实 `worker.cc`。Scheduler 桩提供 Node 10 的任务，SendPipeline 桩可选中该节点，
+但在绑定前返回 IO_ERROR。Pipeline 单测则改用真实 `send_pipeline.cc`，CM 桩提供
+Node 10、Connection 7、QP 2 和 16 个 IO 额度，BufferManager 桩只提供一个槽，响应为 IO_ERROR。
+按测试需要可派生 [test::Provider](stubs/provider.h) 并覆写特定操作。桩没有完整的运行时状态机。
+
+整库测试使用真实 Scheduler、Transport 和 BufferManager。
+[runtime_storage](runtime_storage.cc) 用 BufferManager 正常封组，再验证 FakeProvider 的异步读写、稀疏值、
+跨页数据、BUSY、错误和回收。[runtime_sdk](runtime_sdk.cc) 和 [runtime_stress](runtime_stress.cc)
+覆盖 SDK 读写删查、超时、恢复、并发和排空。完整回归清单见[上层说明](../README.md)。
+
 ## 本地盘框桩
 
 默认构建也能运行 `ctest -L '^cpu$' --output-on-failure`。完整的 [runtime_cpu](runtime_cpu.cc)
@@ -9,7 +91,12 @@
 将响应写回注册区，最后发布 DWORD3。测试无需启动外部服务，桩不会链接进生产库。
 
 第 128 条发送完成时故意扣住盘端回写。此时任务仍在途，注销返回 RESOURCE_BUSY。
-释放回写后才能完成任务并注销。另测部分提交、异常 CQE、BUSY、超时、重连、管理 QP、旧 Key 长度拒绝及多节点并发。
+释放回写后才能完成任务并注销。[故障测试](qualification_faults.cc)还会扣住第 128 条回包，
+再让 24 条命令产生 Flush CQE。跨批轮询回收错误后，桩延迟报告排空，检查 MR、任务及连接均保留，
+确认排空后再验证逐槽结算、重连和读写。[连接管理单测](connection_ut.cc)覆盖先归齐额度后排空 CQ。
+[驱动单测](verbs_device_driver_ut.cc)在模拟的 verbs 接口上验证满深度 128、部分提交、
+无信号尾部、共享发送槽的回收和注销失败重试。[CPU 运行测试](runtime_cpu.cc)检查跨 QP 合链和 SQ 分段。
+另测 BUSY、超时、管理 QP、旧 Key 长度拒绝及多节点并发。
 真实 libibverbs 构建和实机验收条件见[CPU-RoCE 说明](../README.md#cpu-roce)。
 
 ## Soft-RoCE 双进程联调

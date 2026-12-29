@@ -28,7 +28,7 @@ function(kvclient_module_tests module)
         list(APPEND objects ${target})
     endforeach()
     if(NOT test_CASES)
-        set(test_CASES link_test)
+        set(test_CASES link_test ut)
     endif()
     foreach(case IN LISTS test_CASES)
         set(target kvclient_${module}_${case})
@@ -54,7 +54,7 @@ kvclient_module_tests(scheduler REAL src/scheduler/scheduler.cc ${keys}
                       STUBS connection_manager view_manager local_view_exchange
                             router ${transport_stubs})
 kvclient_module_tests(buffer REAL src/buffer/buffer_manager.cc ${buffer_codec_sources}
-                      CASES link_test codec_ut protocol_ut)
+                      CASES link_test ut codec_ut protocol_ut)
 kvclient_module_tests(pipeline REAL src/transport/send_pipeline.cc
                       STUBS connection_manager buffer_manager ${transport_stubs})
 kvclient_module_tests(transport REAL src/transport/transport.cc src/transport/inflight_nodes.cc
