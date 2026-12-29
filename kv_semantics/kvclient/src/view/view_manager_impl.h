@@ -5,6 +5,10 @@
 // View servers fetch source epochs and membership. ViewManager merges them, builds the snapshot
 // and notifies both listeners when the epoch changes.
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include "kvclient/view_manager.h"
 
 namespace kvclient {
@@ -18,6 +22,10 @@ struct SourceView {
     std::uint64_t epoch;
     GlobalView view;
 };
+
+Status ExportView(const std::string& path, const SharedView&);
+Status ImportView(const std::string& path, SharedView&,
+                  std::optional<GlobalEpoch> knownEpoch = std::nullopt);
 
 // Each ViewServer owns the adaptor for its configured source protocol.
 class ViewAdaptor {
@@ -48,11 +56,21 @@ struct ViewServer {
 };
 // Per-instance refresh state. Own the local exchange and borrow the listeners.
 struct ViewManagerImpl {
+    explicit ViewManagerImpl(std::unique_ptr<LocalViewExchange> exchange)
+        : injected(exchange != nullptr), local(std::move(exchange))
+    {
+    }
+    const bool injected;  // Keep an injected exchange across Stop/Init cycles.
     std::unique_ptr<LocalViewExchange> local;
     ViewConfig config;
     std::vector<ViewServer> viewServers;
     std::vector<ViewListener*> listeners;
     std::optional<GlobalEpoch> lastGlobalEpoch;
+    std::mutex lock;
+    std::condition_variable wake;
+    bool configured{};
+    bool running{};
+    std::thread looper;
     // Refresh dynamic membership at the configured interval until Stop.
     void ViewLooper();
     // Merge source nodes and KVNS member lists using the same global NodeId mapping.

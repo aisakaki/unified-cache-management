@@ -5,8 +5,8 @@
 // ViewManager merges source views and builds routes for each new epoch. It sends the same
 // candidate snapshot to ConnectionManager and Transport.
 
-#include "kvclient/view.h"
 #include <optional>
+#include "kvclient/view.h"
 
 namespace kvclient {
 
@@ -17,6 +17,7 @@ class LocalViewExchange final {
 public:
     // Own the local exchange state independently of the snapshots built from it.
     LocalViewExchange();
+    explicit LocalViewExchange(std::string name);
     // Release the exchange after local readers and publishers stop.
     ~LocalViewExchange();
     // Make the merged membership and epoch available to local readers on behalf of the master.

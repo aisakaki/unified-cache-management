@@ -5,10 +5,11 @@
 // A snapshot pairs a versioned cluster view with its routes. CM publishes the snapshot and
 // Scheduler retains it for the lifetime of the Task.
 
-#include "kvclient/base.h"
-#include "kvclient/router.h"
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include "kvclient/base.h"
+#include "kvclient/router.h"
 
 namespace kvclient {
 
@@ -51,6 +52,9 @@ struct ViewConfig {
     std::size_t virtualNodes;
     std::chrono::minutes refreshInterval;
     std::chrono::minutes refreshTimeout;
+    std::string masterFile{};  // Shared snapshot export or remote Master input.
+    // Absent disables automatic exchange creation. An empty name selects process-local storage.
+    std::optional<std::string> exchangeName{};
 };
 
 // Changes from the previous snapshot. updateViews contains nodes with changed endpoints.
