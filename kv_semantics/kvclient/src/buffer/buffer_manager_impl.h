@@ -5,22 +5,23 @@
 // Each Worker draws send groups from its ring. Workers share the response group pool and the
 // instance WQE budget.
 
+#include <atomic>
 #include "kvclient/buffer_manager.h"
 #include "kvclient/wire.h"
-#include <atomic>
 
 namespace kvclient {
 
 struct BufferManagerImpl {
     TransportProvider* provider{};
-    BufferLayout layout;
+    BufferLayout layout{};
     // Last allocated slot per send group, indexed by GroupId. Reset to -1 before reuse.
     std::vector<std::int32_t> curAllocSlot;
-    std::atomic<std::size_t> availableInflightWQE;
+    std::size_t maxInflightWqe{};
+    std::atomic<std::size_t> availableInflightWQE{0};
     std::unique_ptr<std::atomic<std::uint64_t>[]> wrGroupBitmap;
 
-    // Wait for enough WQEs and use compare-and-exchange to claim the full count at once.
-    bool ConsumeInflightWQE(std::size_t count);
+    // Claim the full count with CAS or return false if the available credit is insufficient.
+    bool ConsumeInflightWQE(std::size_t count, bool& exhausted);
 
     // Clear a reusable send group in the specified Worker ring before refilling it.
     Status ReleaseSGEGroup(WorkerId, GroupId);

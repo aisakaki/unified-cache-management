@@ -49,9 +49,9 @@ public:
 private:
     friend class BufferManager;
     WRGroupId id_{};
-    TransportProvider* provider_{};
     std::byte* meta_{};
     const WriteRsp* slots_{};
+    TransportProvider* provider_{};
 };
 
 }  // namespace kvclient

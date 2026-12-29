@@ -91,3 +91,10 @@ if(KVCLIENT_MODULE STREQUAL "all")
     target_link_libraries(kvclient_contracts PRIVATE kvclient_common)
     set_target_properties(kvclient_contracts PROPERTIES UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
 endif()
+
+# Compile the shared wire protocol with this target's isolated 16-byte SDK.
+set(buffer_codec_sources src/buffer/kv_codec.cc ../src/trans/proto/kv_protocol.cc)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+    set_property(SOURCE ../src/trans/proto/kv_protocol.cc APPEND PROPERTY
+                 COMPILE_OPTIONS -Wno-error=attributes)
+endif()

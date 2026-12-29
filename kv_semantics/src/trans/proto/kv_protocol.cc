@@ -460,7 +460,7 @@ Status KvBatchStoreProtocol::ValidateRequest(const KvBatchStoreRequest& r) const
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
         const auto& entry = r.entries[i];
-        if (IsCacheKeyAllZero(entry.key)) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(entry.key)) [[unlikely]] {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] key is all zeros in BatchStore request");
@@ -638,7 +638,7 @@ Status KvBatchRetrieveProtocol::ValidateRequest(const KvBatchRetrieveRequest& r)
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
         const auto& entry = r.entries[i];
-        if (IsCacheKeyAllZero(entry.key)) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(entry.key)) [[unlikely]] {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] key is all zeros in BatchRetrieve request");
@@ -814,7 +814,7 @@ Status KvDeleteProtocol::ValidateRequest(const KvDeleteRequest& r) const
         }
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
-        if (IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "key[" + std::to_string(i) + "] is all zeros in Delete request");
         }
@@ -965,7 +965,7 @@ Status KvExistProtocol::ValidateRequest(const KvExistRequest& r) const
         }
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
-        if (IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "key[" + std::to_string(i) + "] is all zeros in Exist request");
         }
@@ -1064,6 +1064,15 @@ Status KvKeepAliveProtocol::PackSqe(const SqeRequest& req, std::uint32_t* target
     target[3] = r.response_buffer_addr & 0xFFFFFFFFULL;
     target[4] = (r.response_buffer_addr >> 32) & 0xFFFFFFFFULL;
     target[5] = r.response_mr_key;
+    return Status::OK();
+}
+
+Status KvKeepAliveProtocol::UnpackCqe(const std::uint32_t* data, std::uint16_t,
+                                      KvResponse& out) const
+{
+    UnpackCqeBase(data, out);
+    out.result_buffer.clear();
+    out.existing_key_number = 0;
     return Status::OK();
 }
 

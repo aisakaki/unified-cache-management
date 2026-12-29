@@ -37,6 +37,8 @@ public:
     // Take a contiguous prefix within sgesPerGroup. Wait for and charge one instance WQE
     // per returned pair. Only the first Allocation::allocated keys are valid. Each
     // SlotKey identifies the response and the same slot index in the send group.
+    // On exhaustion with an unsealed prefix, return RESOURCE_BUSY so its Worker
+    // can publish the prefix before waiting for additional WQEs.
     Allocation AllocateSGEBuffer(GroupId, Range<SlotKey>);
 
     // Return the maximum IO count that fits the command format and negotiated MTU.

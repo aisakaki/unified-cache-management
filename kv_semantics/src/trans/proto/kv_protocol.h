@@ -110,6 +110,7 @@ public:
     bool lr{false};
     bool rflag{false};
     std::uint16_t batch_number{0};
+    bool allowZeroKeys{false};  // In-memory backend only. Never serialized.
     std::vector<KvBatchStoreEntry> entries;
 };
 
@@ -131,6 +132,7 @@ public:
     bool lr{false};
     bool rflag{false};
     std::uint16_t batch_number{0};
+    bool allowZeroKeys{false};  // In-memory backend only. Never serialized.
     std::vector<KvBatchRetrieveEntry> entries;
 };
 
@@ -142,6 +144,7 @@ public:
     std::uint32_t response_mr_key{0};
     bool rflag{false};
     std::uint16_t batch_number{0};
+    bool allowZeroKeys{false};  // In-memory backend only. Never serialized.
     std::vector<BinaryKey> keys;
 };
 
@@ -154,6 +157,7 @@ public:
     bool rflag{false};
     bool sc{true};
     std::uint16_t batch_number{0};
+    bool allowZeroKeys{false};  // In-memory backend only. Never serialized.
     std::vector<BinaryKey> keys;
 };
 
@@ -181,8 +185,7 @@ public:
     virtual Status PackSqe(const SqeRequest& req, std::uint32_t* target) = 0;
     virtual std::size_t PackedSize(const SqeRequest& req) const = 0;
 
-    virtual Status UnpackCqe(const std::uint32_t* data, std::uint16_t batch_number,
-                             KvResponse& out) const
+    virtual Status UnpackCqe(const std::uint32_t*, std::uint16_t, KvResponse&) const
     {
         return Status::Error(StatusCode::UNSUPPORTED, "CQE unpack not supported for this opcode");
     }
@@ -193,7 +196,7 @@ public:
 class KvStoreProtocol : public KvProtocol {
 public:
     Status PackSqe(const SqeRequest& req, std::uint32_t* target) override;
-    std::size_t PackedSize(const SqeRequest& req) const override
+    std::size_t PackedSize(const SqeRequest&) const override
     {
         return kSqeDwordCount * sizeof(std::uint32_t);
     }
@@ -208,7 +211,7 @@ private:
 class KvRetrieveProtocol : public KvProtocol {
 public:
     Status PackSqe(const SqeRequest& req, std::uint32_t* target) override;
-    std::size_t PackedSize(const SqeRequest& req) const override
+    std::size_t PackedSize(const SqeRequest&) const override
     {
         return kSqeDwordCount * sizeof(std::uint32_t);
     }
@@ -275,10 +278,12 @@ private:
 class KvKeepAliveProtocol : public KvProtocol {
 public:
     Status PackSqe(const SqeRequest& req, std::uint32_t* target) override;
-    std::size_t PackedSize(const SqeRequest& req) const override
+    std::size_t PackedSize(const SqeRequest&) const override
     {
         return kSqeDwordCount * sizeof(std::uint32_t);
     }
+    Status UnpackCqe(const std::uint32_t* data, std::uint16_t batch_number,
+                     KvResponse& out) const override;
     Status VerifyPackedBuffer(const std::uint32_t* data, std::size_t length) const override;
 
 private:
