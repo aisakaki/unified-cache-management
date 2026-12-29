@@ -5,16 +5,27 @@
 // Transport owns the Worker queues and both completion loops. NodeId modulo the Worker count
 // assigns each queue to one consumer.
 
-#include "kvclient/transport.h"
+#include <thread>
 #include "completion_looper.h"
 #include "inflight_nodes.h"
+#include "kvclient/transport.h"
 #include "worker.h"
 #include "write_rsp_looper.h"
-#include <thread>
 
 namespace kvclient {
 
 struct TransportImpl {
+    std::mutex dispatchLock;
+    bool accepting{};
+    // Each child belongs to one partition. Count that partition once per FIFO head,
+    // without waiting for Workers that own no children of this Task.
+    std::mutex traversalLock;
+    std::vector<TaskRef> traversed;
+    std::size_t coveredSubTasks{};
+    void InitWorkerQueues(std::size_t count);
+    bool Traversed(WorkerId, const TaskRef&, std::size_t covered);
+    void WakeWorkers();
+
     // Queues are shared with the owning Worker. Only that Worker takes batches from a Node.
     std::vector<WorkerQueues> subTaskQueueList;
     InflightNodes inflightNodes;
