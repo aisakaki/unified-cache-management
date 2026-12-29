@@ -1,5 +1,17 @@
 # KVClient 模块测试
 
+## 本地盘框桩
+
+默认构建也能运行 `ctest -L '^cpu$' --output-on-failure`。完整的 [runtime_cpu](runtime_cpu.cc)
+从 SDK 入口执行，使用与生产库相同的核心目标文件，仅在链接时用
+[cpu_appliance.cc](stubs/cpu_appliance.cc) 提供设备入口。桩在 IPv4 回环地址上监听 TCP，复用控制报文编解码。
+它在同一进程内独立解析 SEND 的 SQE，按端口、地址、长度和 rkey 校验访问范围，用内存模拟盘端数据，
+将响应写回注册区，最后发布 DWORD3。测试无需启动外部服务，桩不会链接进生产库。
+
+第 128 条发送完成时故意扣住盘端回写。此时任务仍在途，注销返回 RESOURCE_BUSY。
+释放回写后才能完成任务并注销。另测部分提交、异常 CQE、BUSY、超时、重连、管理 QP、旧 Key 长度拒绝及多节点并发。
+真实 libibverbs 构建和实机验收条件见[CPU-RoCE 说明](../README.md#cpu-roce)。
+
 ## Soft-RoCE 双进程联调
 
 单机可按[双虚拟机搭建和复跑说明](rxe/README.md)自动启动两端并校验抓包。

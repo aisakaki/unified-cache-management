@@ -123,3 +123,98 @@ endif()
 if(BUILD_TESTING)
     include(tests/modules.cmake)
 endif()
+
+if(NOT KVCLIENT_MODULE STREQUAL "all")
+    return()
+endif()
+
+add_library(kvclient_core OBJECT
+    ${cpu_sources}
+    ../src/client/key_resolver.cc
+    src/config.cc
+    src/kv_client_instance.cc
+    src/router/router.cc
+    src/view/view_manager.cc
+    src/view/view_io.cc
+    src/connection/connection.cc
+    src/connection/connection_manager.cc
+    src/scheduler/scheduler.cc
+    src/buffer/buffer_manager.cc
+    ${buffer_codec_sources}
+    src/provider/fake/fake_provider.cc
+    src/transport/transport.cc
+    src/transport/inflight_nodes.cc
+    src/transport/send_pipeline.cc
+    src/transport/worker.cc
+    src/transport/completion_looper.cc
+    src/transport/write_rsp_looper.cc)
+target_include_directories(kvclient_core PRIVATE src ../src/client ../src/trans ../src/common/third_party/xxhash)
+target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads)
+set_target_properties(kvclient_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(kvclient STATIC $<TARGET_OBJECTS:kvclient_core> ${cpu_device})
+add_library(kvclient::kvclient ALIAS kvclient)
+target_include_directories(kvclient PRIVATE src)
+if(KVCLIENT_ENABLE_CPU_ROCE)
+    target_include_directories(kvclient SYSTEM PRIVATE "${IBVERBS_INCLUDE_DIR}")
+    target_link_libraries(kvclient PRIVATE "${IBVERBS_LIBRARY}")
+endif()
+target_link_libraries(kvclient PUBLIC kvclient_common Threads::Threads)
+set_target_properties(kvclient PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+    function(kvclient_test name)
+        add_executable(kvclient_${name} tests/${name}.cc)
+        target_include_directories(kvclient_${name} PRIVATE src ../src/client ../src/trans)
+        target_link_libraries(kvclient_${name} PRIVATE kvclient)
+        add_test(NAME kvclient_${name} COMMAND kvclient_${name})
+        set_tests_properties(kvclient_${name} PROPERTIES TIMEOUT 90)
+    endfunction()
+    # The disk fixture replaces only the device boundary. The SDK and provider are production objects.
+    foreach(name runtime_cpu qualification_faults)
+        add_executable(kvclient_${name} tests/${name}.cc tests/stubs/cpu_appliance.cc
+                       $<TARGET_OBJECTS:kvclient_core>)
+        target_link_libraries(kvclient_${name} PRIVATE kvclient_test_headers)
+        add_test(NAME kvclient_${name} COMMAND kvclient_${name})
+        set_tests_properties(kvclient_${name} PROPERTIES TIMEOUT 90 LABELS cpu)
+    endforeach()
+
+    # Explicitly invoked only on an isolated RDMA test network. Both processes
+    # use libibverbs. The appliance never links the client or its device stub.
+    if(KVCLIENT_ENABLE_CPU_ROCE)
+        add_executable(kvclient_rxe_client tests/rxe_client.cc)
+        target_link_libraries(kvclient_rxe_client PRIVATE kvclient::kvclient)
+        add_executable(kvclient_rxe_appliance tests/rxe_appliance.cc
+                       src/provider/cpu/roce_wire.cc src/provider/cpu/roce_tcp_channel.cc)
+        target_include_directories(kvclient_rxe_appliance PRIVATE src)
+        target_include_directories(kvclient_rxe_appliance SYSTEM PRIVATE "${IBVERBS_INCLUDE_DIR}")
+        target_link_libraries(kvclient_rxe_appliance PRIVATE kvclient_common Threads::Threads
+                              "${IBVERBS_LIBRARY}")
+    endif()
+
+    kvclient_test(runtime_control)
+    kvclient_test(runtime_storage)
+    kvclient_test(runtime_transport)
+    kvclient_test(runtime_sdk)
+    kvclient_test(runtime_stress)
+    kvclient_test(qualification_control)
+    kvclient_test(qualification_sdk)
+    kvclient_test(qualification_scale)
+    set_tests_properties(kvclient_qualification_scale PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+    set_property(TEST kvclient_qualification_control kvclient_qualification_sdk
+                 kvclient_qualification_scale
+                 kvclient_qualification_faults APPEND PROPERTY LABELS qualification)
+
+    # Exercise the same public headers and library that an external consumer uses.
+    add_executable(kvclient_roundtrip examples/roundtrip.cc)
+    target_link_libraries(kvclient_roundtrip PRIVATE kvclient::kvclient)
+    add_test(NAME kvclient_roundtrip COMMAND kvclient_roundtrip "${CMAKE_CURRENT_SOURCE_DIR}/examples/host.cfg")
+    set_tests_properties(kvclient_roundtrip PROPERTIES TIMEOUT 30)
+
+    # Deliberately link the old 8-byte resolver in a separate executable.
+    add_executable(kvclient_legacy_key tests/legacy_key.cc ../src/client/key_resolver.cc)
+    target_compile_features(kvclient_legacy_key PRIVATE cxx_std_17)
+    target_include_directories(kvclient_legacy_key PRIVATE
+        ../include ../src/client ../src/common/third_party/xxhash)
+    add_test(NAME kvclient_legacy_key COMMAND kvclient_legacy_key)
+endif()

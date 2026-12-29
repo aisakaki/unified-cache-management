@@ -5,6 +5,9 @@
 // KvClientInstance owns the SDK lifecycle. Scheduler handles tasks and the selected provider
 // handles registration of caller-owned memory.
 
+#include <mutex>
+#include <shared_mutex>
+#include <utility>
 #include "kv_client.h"
 #include "kvclient/buffer_manager.h"
 #include "kvclient/connection_manager.h"
@@ -12,7 +15,6 @@
 #include "kvclient/transport.h"
 #include "kvclient/transport_provider.h"
 #include "kvclient/view_manager.h"
-#include <utility>
 
 namespace kvclient {
 
@@ -35,10 +37,9 @@ public:
     // Bind Transport to scheduler_ and register both listeners before the first view
     // update. Start the scheduler after the dependencies are ready.
     Status Init(const kv::KvClientConfig&) override;
-    // Drain scheduler_ and stop view updates. Call connections_.Quiesce() before
-    // transport_.Stop() so no new KeepAlive tasks arrive while Transport drains.
-    // Then call connections_.Stop(), provider_->Shutdown() and buffers_.Shutdown()
-    // in order. Keep the provider available for Free until buffers are released.
+    // Drain scheduler_ while Transport can still complete requests. Stop all buffer
+    // users and call provider_->Shutdown() before buffers_.Shutdown(). Keep the
+    // provider available for Free until BufferManager releases its storage.
     Status Shutdown() override;
 
     // Scheduler owns the task IDs, inputs and ordered results.
@@ -81,16 +82,36 @@ public:
     Status RegisterRegions(const std::vector<MemoryRegion>& regions,
                            std::vector<RegisteredMemory>& registered) override
     {
-        if (!provider_) { return {StatusCode::NOT_INITIALIZED, {}}; }
+        std::shared_lock guard(registration_);
+        if (state_ != State::Running) { return {StatusCode::NOT_INITIALIZED, {}}; }
         return provider_->RegisterRegions({regions.data(), regions.size()}, registered);
     }
     Status UnregisterRegions(const std::vector<RegisteredMemory>& registered) override
     {
-        if (!provider_) { return {StatusCode::NOT_INITIALIZED, {}}; }
+        std::shared_lock guard(registration_);
+        if (state_ != State::Running) { return {StatusCode::NOT_INITIALIZED, {}}; }
         return provider_->UnregisterRegions({registered.data(), registered.size()});
     }
 
 private:
+    enum class State {
+        Stopped,
+        Running,
+        CleanupPending,  // Keep the provider until Shutdown releases the remaining buffers.
+    };
+
+    // The caller holds lifecycle_. Wait for outstanding MR calls before closing
+    // registration, then release the registration lock before draining IO.
+    void SetState(State state)
+    {
+        std::unique_lock guard(registration_);
+        state_ = state;
+    }
+
+    std::mutex lifecycle_;
+    std::shared_mutex registration_;
+    State state_{State::Stopped};  // Written under both locks, read under either one.
+    const bool injectedProvider_;
     std::unique_ptr<TransportProvider> provider_;
     BufferManager buffers_;
     Transport transport_;
