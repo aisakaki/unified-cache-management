@@ -5,6 +5,7 @@
 // The instance provider supplies communication memory and connections. It consumes sealed
 // groups, advances the send head and writes confirmed errors to the original response slots.
 
+#include <atomic>
 #include "kvclient/connection_manager.h"
 
 namespace kvclient {
@@ -19,6 +20,7 @@ struct CommandResources {
     std::uint16_t token{};  // Nonzero per-QP identifier for the response owner.
     std::uint32_t replyRkey{};
     Range<std::uint32_t> dataRkeys{};
+    bool allowZeroKeys{};  // The in-memory backend accepts every 16-byte key.
 };
 
 // Mirror holds outgoing commands. Share gives the host and device access to responses.
@@ -130,6 +132,8 @@ private:
     // Release resources before publishing a confirmed reply or transport failure.
     // Return false if the probe must be retried. Only a completed probe can time out.
     virtual bool TryConfirm(WRGroupId, SlotId, PathId) noexcept { return true; }
+    friend struct ConnectionManagerImpl;
+    virtual std::shared_ptr<const std::atomic<bool>> DrainFlag(PathId) { return {}; }
 };
 
 }  // namespace kvclient

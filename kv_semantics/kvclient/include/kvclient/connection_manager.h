@@ -5,12 +5,12 @@
 // ConnectionManager reconciles connections with each view and publishes snapshots to Scheduler.
 // It selects paths for SendPipeline, accounts for QP credits and recovers failed connections.
 
-#include "kvclient/base.h"
-#include "kvclient/view.h"
 #include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
+#include "kvclient/base.h"
+#include "kvclient/view.h"
 
 namespace kvclient {
 
@@ -78,8 +78,7 @@ public:
     ~ConnectionManager() override;
     // Borrow the selected provider through Stop, including recovery and final disconnects.
     Status Start(const ConnectionOptions&, TransportProvider&);
-    // Stop and join the KeepAlive producer. Keep paths and Node mappings available
-    // until Transport has settled all outstanding commands, including probes.
+    // Join the KeepAlive producer before Transport stops accepting tasks.
     void Quiesce() noexcept;
     // Stop CM background work and close managed connections after outstanding users finish.
     Status Stop();
@@ -111,6 +110,8 @@ public:
     // Report the state of the specified QP on its owning connection.
     Status GetQPState(PathId, ChannelState&) const;
     // Exclude a draining QP from new selections while existing commands settle.
+    // Only the first Active-to-Draining caller initiates error handling. Later callers get
+    // RESOURCE_BUSY.
     Status UpdateQPState(PathId, ChannelState);
 
 private:
