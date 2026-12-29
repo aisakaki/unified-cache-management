@@ -25,6 +25,8 @@ struct WorkerImpl {
         bool IsTimeout(TimePoint now, std::chrono::milliseconds timeout) const;
     };
 
+    WorkerImpl(WorkerId, WorkerQueues&, InflightNodes&, Scheduler&, std::unique_ptr<SendPipeline>,
+               std::chrono::milliseconds);
     WorkerId workerId;
     WorkerQueues& queues;
     InflightNodes& inflightNodes;
@@ -41,6 +43,22 @@ struct WorkerImpl {
     // Admitted Nodes with work left through curTask can still make progress during contention.
     std::unordered_map<TaskId, std::unordered_set<NodeId>> rescanTasks;
 
+    // Worker is the sole consumer, producers only append under the NodeQueue lock.
+    bool advanced{};
+    TaskRef acknowledged;
+    std::vector<const ResolvedIo*> inputs;
+    std::vector<NodeId> replay;
+    std::shared_ptr<NodeQueue> FindQueue(NodeId);
+    bool IsError(TaskId, NodeId) const;
+    bool NeedsRescan(TaskId, NodeId) const;
+    bool HasAdmittedRescan() const;
+    void TrackRescan(TaskId, NodeQueue&);
+    void ClearRescan(TaskId, NodeId);
+    void FailFront(NodeQueue&, StatusCode);
+    void Pack(NodeQueue&, const SubTaskRef&, const PathRequest&, SendPipeline::Selection&);
+    // On success, count every child owned by this Worker, including prepacked children.
+    bool FinishedRound(std::size_t& covered) const;
+
     // Created only for a disk BUSY. The original slices stay pending until every
     // part has settled, even when a new path admits fewer IOs per command.
     struct BusyRetry {
@@ -52,6 +70,7 @@ struct WorkerImpl {
         std::size_t offset{};
         BatchRef attempt{};
         std::optional<TimePoint> unavailableSince{};
+        std::size_t membership{1};
 
         bool Resolve();
     };
@@ -62,7 +81,7 @@ struct WorkerImpl {
     Status Retry(BusyRetry&);
     Status Admit(NodeId);
 
-    // Recompute blockingAcquire for each Allocate attempt, including retries after Rescan.
+    // A stalled rescan disables nonblocking acquisition for the next attempt only.
     // Compare this Worker's occupied Nodes with half the average Node budget. Equality
     // permits blocking. Also allow blocking if there are no rescans, the budget
     // is unlimited or workerCount is zero.
@@ -80,7 +99,8 @@ struct WorkerImpl {
     // Check admitted Nodes with HasAvailableConnection. Each rescan visit uses its own
     // local selection. If unavailable, skip Nodes with outstanding WQEs and move idle
     // Nodes to ErrorTasks after releasing their credit.
-    void Rescan();
+    // Return whether any batch was packed. This is not a full Worker round.
+    bool Rescan();
     // Retire a fully traversed Task when no rescans remain. Continue filling from the next Task
     // or flush if the full round found no packable IO.
     void FinishRound();
@@ -89,9 +109,10 @@ struct WorkerImpl {
     // Append the mapping to the batch and publish its index with the cursor
     // under SubTask::progressLock.
     // Release it before visiting another child or submitting.
+    SubBatch TakeBatch(NodeQueue&, std::size_t batchLimit, BatchRef&);
     Status BuildSubBatch(NodeQueue&, std::size_t batchLimit, const SendPipeline::Selection&);
     // Add the Node and set the timestamp only on the first error for this Task.
-    void MarkError(TaskId, NodeId, TimePoint);
+    void MarkError(TaskId, NodeId, TimePoint = std::chrono::steady_clock::now());
     // Remove a recovered or expired Node and drop the Task entry when empty.
     void RemoveError(TaskId, NodeId);
 };
