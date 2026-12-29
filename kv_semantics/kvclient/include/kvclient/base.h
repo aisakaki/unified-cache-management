@@ -4,12 +4,12 @@
 
 // Shared SDK types, identifiers and instance limits for routing, dispatch and completion.
 
-#include "kv_types.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include "kv_types.h"
 
 namespace kvclient {
 
@@ -63,7 +63,7 @@ struct IoLimits {
     std::size_t maxInflightWqe{8192};
     std::int32_t numaNode{-1};
     std::chrono::milliseconds ioSendTimeout{1000};  // No path for a send or retry.
-    std::int32_t maxInflightNode{32};  // -1 disables the node limit.
+    std::int32_t maxInflightNode{32};               // -1 disables the node limit.
     std::chrono::seconds busyDuration{1};
     // Physical slots in each send and response group, independent of IOs per command.
     std::size_t sgesPerGroup{1024};  // 32 through 1024 inclusive.
@@ -81,13 +81,15 @@ struct ConnectionOptions {
     std::chrono::milliseconds keepAliveTimeout{5000};
     std::chrono::milliseconds keepAliveInterval{100};
     std::vector<std::chrono::seconds> reconnectDelays{
-        std::chrono::seconds{5}, std::chrono::seconds{10}, std::chrono::seconds{30}, std::chrono::seconds{60}};
-    std::size_t snapshotCapacity;
-    bool adminQp;  // Determined by the M900 connection configuration.
+        std::chrono::seconds{5}, std::chrono::seconds{10}, std::chrono::seconds{30},
+        std::chrono::seconds{60}};
+    std::size_t snapshotCapacity{4};
+    bool adminQp{};  // Determined by the M900 connection configuration.
 };
 
 // Borrow the contiguous elements for the duration of a synchronous call.
-template <class T> struct Range {
+template <class T>
+struct Range {
     T* data;
     std::size_t size;
 };

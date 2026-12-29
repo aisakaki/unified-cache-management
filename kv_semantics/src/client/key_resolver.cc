@@ -189,10 +189,20 @@ Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
         const std::string_view component =
             parsed.component ? std::string_view(*parsed.component) : std::string_view{};
         const auto kvns = FormatNamespaceName(baseKvns, component, parsed.ppRank);
-        auto hash = XXH64(parsed.identity.data(), parsed.identity.size(), HASH_SEED_VALUE);
-        for (auto& byte : resolvedKey.keyBytes) {
-            byte = static_cast<std::byte>(hash & 0xff);
-            hash >>= 8;
+        if constexpr (kCacheKeySizeBytes == 16) {
+            // The 16-byte SDK uses both halves of XXH3 in little-endian order.
+            const auto hash = XXH3_128bits(parsed.identity.data(), parsed.identity.size());
+            for (std::size_t i = 0; i < 8; ++i) {
+                resolvedKey.keyBytes[i] = static_cast<std::byte>((hash.low64 >> (8 * i)) & 0xff);
+                resolvedKey.keyBytes[8 + i] =
+                    static_cast<std::byte>((hash.high64 >> (8 * i)) & 0xff);
+            }
+        } else {
+            auto hash = XXH64(parsed.identity.data(), parsed.identity.size(), HASH_SEED_VALUE);
+            for (auto& byte : resolvedKey.keyBytes) {
+                byte = static_cast<std::byte>(hash & 0xff);
+                hash >>= 8;
+            }
         }
         resolvedKey.gnsid = HashNamespace(kvns);
     }

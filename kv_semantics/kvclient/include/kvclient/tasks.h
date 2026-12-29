@@ -5,10 +5,10 @@
 // Scheduler splits a Task by Node. Workers combine compatible IOs across Tasks. Batch slices
 // map the shared command results back to each input position.
 
-#include "kvclient/connection_manager.h"
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include "kvclient/connection_manager.h"
 
 namespace kvclient {
 
@@ -64,6 +64,7 @@ struct SubTask {
     std::size_t cursor{};
     std::vector<BatchSliceRef> sliceRefs{};
     bool completionReported{};  // Siblings can keep this Task in later completion scans.
+    StatusCode sendFailure{StatusCode::OK};  // Apply after previously submitted slices settle.
 };
 // Workers read the resolved inputs and write each result at its original position.
 struct Task {
