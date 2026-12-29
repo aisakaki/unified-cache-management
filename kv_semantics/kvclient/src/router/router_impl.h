@@ -5,8 +5,8 @@
 // Each snapshot owns a set of KVNS rings. Lookup combines the KVNS ID and the full key to
 // locate a Node.
 
-#include "kvclient/router.h"
 #include <unordered_map>
+#include "kvclient/router.h"
 
 namespace kvclient {
 
