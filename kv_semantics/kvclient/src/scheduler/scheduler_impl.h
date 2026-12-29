@@ -5,13 +5,18 @@
 // Scheduler tracks requests by TaskId. TaskLooper routes queued work, and completion of the
 // last SubTask makes the ordered result available to waiters.
 
-#include "kvclient/scheduler.h"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <variant>
+#include "kvclient/scheduler.h"
+
+namespace kv {
+class KeyResolver;
+}
 
 namespace kvclient {
 
@@ -24,8 +29,20 @@ struct InputRequest {
 
 // KvClientInstance owns these dependencies until the task loop and its callbacks have stopped.
 struct SchedulerImpl {
+    SchedulerImpl(const ConnectionManager& cm, Transport& tx) : connections(cm), transport(tx) {}
     const ConnectionManager& connections;
     Transport& transport;
+    std::shared_ptr<const kv::KeyResolver> resolver;
+    std::unordered_map<KvnsId, std::size_t> sizes;
+    std::thread taskThread;
+    std::condition_variable queued;
+    std::condition_variable drained;
+    bool stopping{true};  // queueLock
+    // registryLock protects admission, task IDs, the map and the drain predicate.
+    bool accepting{};
+    std::size_t active{};
+    std::uint64_t defaultWaitMs{};
+    TaskId nextId{};
     // Only business Tasks enter records. CM probes need no result delivery.
     struct Record final {
         // Drop the execution reference at finalization. A Worker finishing traversal
@@ -48,6 +65,8 @@ struct SchedulerImpl {
     std::mutex queueLock;
     std::deque<std::shared_ptr<Record>> taskQueue;
     std::deque<TaskRef> sendTasks;
+    // A timeout consumes the ID, but the record still participates in completion.
+    Status ReadResult(TaskId, std::uint64_t timeoutMs, bool wait, TaskResult&);
     // Register the request and enqueue it for asynchronous processing. Return its task ID.
     Status Accept(Command, QueryMode, InputRequest&&, TaskId&);
     // Consume queued tasks one at a time. A failed snapshot lookup ends the task before IO.
