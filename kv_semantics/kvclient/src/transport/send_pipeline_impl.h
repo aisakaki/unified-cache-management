@@ -19,6 +19,8 @@ struct SendPipelineImpl {
 
     // Keep only the send group ID while filling it. BufferManager resolves the paired slots.
     std::optional<GroupId> curSGEGroup;
+    bool nonempty{};
+    Status Flush();
 
     // Test the last allocated pair against the configured capacity, not the wire array size.
     static bool IsLastSlot(SlotId slot, const IoLimits& limits) noexcept;
