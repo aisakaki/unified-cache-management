@@ -58,6 +58,7 @@ private:
     StatusCode AcquireCommandResources(PathId, const SlotKey&, const SubBatch&,
                                        CommandResources&) override;
     bool TryConfirm(WRGroupId, SlotId, PathId) noexcept override;
+    std::shared_ptr<const std::atomic<bool>> DrainFlag(PathId) override;
     std::unique_ptr<CpuProviderImpl> impl_;
 };
 

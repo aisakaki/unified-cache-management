@@ -2,43 +2,125 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Host senders post commands and ring each affected QP once per group. CQ processing tracks
-// local SQ completion independently of business results.
-
+#include <atomic>
+#include <bitset>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <thread>
+#include "device.h"
 #include "kvclient/cpu_provider.h"
 #include "kvclient/wire.h"
-#include <deque>
+#include "roce_tcp_channel.h"
 
 namespace kvclient {
 
 struct CpuProviderImpl {
-    struct Connection;
+    struct Port {
+        SourceEndpoint source;
+        std::shared_ptr<cpu::Device> device;
+        std::unique_ptr<cpu::Region> replies;
+    };
+    struct Registration {
+        RegisteredMemory record;
+        std::vector<std::unique_ptr<cpu::Region>> regions;
+        bool retiring{};
+    };
+    // One entry per physical response slot, indexed by WRGroup and slot number.
+    // A slot can outlive its SQ entry and is never polled by the CQ thread.
+    struct Response {
+        std::uint16_t token{};  // Set by the Worker before Seal, independent of the send image.
+        bool submitted{};       // Protected by Connection::lock after Seal.
+        std::uint8_t sq{};
+        static_assert(cpu::kSqDepth <= 256);
+        std::vector<std::shared_ptr<Registration>> pinned;
+    };
+    struct Path {
+        enum class State { Active, Faulted, Requested, Draining, Drained, Closing, Closed };
+        std::unique_ptr<cpu::Queue> queue;
+        std::uint64_t posted{};
+        std::uint64_t retired{};
+        std::size_t unsignaled{};
+        std::uint16_t nextToken{};  // Only the owning Worker allocates tokens on the QP.
+        State state{State::Active};
+        std::optional<std::uint32_t> event;
+        // Local wr_id -> physical response index + 1. Zero denotes an already
+        // answered or unused SQ entry. A reply can precede its local completion.
+        std::array<std::size_t, cpu::kSqDepth> sq{};
+        std::bitset<cpu::kSqDepth> errors;
+        std::shared_ptr<std::atomic<bool>> drained{std::make_shared<std::atomic<bool>>(false)};
+    };
+    struct Connection {
+        std::mutex lock;
+        roce::TcpChannel channel;
+        NodeId node{};
+        ConnectionId id{};
+        std::size_t port{};
+        std::vector<Path> paths;
+        NegotiatedPath limits;
+        std::size_t maxTransfer{};
+    };
+    struct Chain {
+        std::shared_ptr<Connection> connection;
+        QpId qp;
+        std::size_t first;
+        std::size_t count;
+    };
+    struct Sender {
+        std::mutex lock;
+        std::size_t front{}, count{};
+        std::vector<unsigned char> invalid;
+        std::unique_ptr<cpu::Packet[]> packets;
+        std::vector<Chain> chains;
+        Status affinity;
+        std::thread thread;
+    };
+    struct Allocation {
+        std::size_t bytes;
+        MemType type;
+    };
 
-    std::unordered_map<ConnectionId, std::shared_ptr<Connection>> conns;
-    std::vector<std::size_t> workerToSender;
-    // Each SGE identifies its own connection and QP within the sealed group.
-    std::vector<std::deque<SealedGroup>> sendTaskQueue;
+    // Lifetime protects the ports and layout from shutdown while the public API is in use.
+    // No registry lock is held over TCP setup or an acquisition of Connection::lock.
+    std::shared_mutex lifetime;
+    std::unordered_map<void*, Allocation> allocations;
+    std::vector<Port> ports;
+    std::unique_ptr<Response[]> responses;
+    ConnectionOptions options;
+    IoLimits limits;
     BufferLayout layout;
+    std::mutex registry;
+    std::unordered_map<ConnectionId, std::shared_ptr<Connection>> conns;
+    std::vector<std::vector<std::shared_ptr<Connection>>> workers;
+    std::vector<std::thread> pollers;
+    std::mutex memory;
+    std::unordered_map<kv::MRHandle, std::shared_ptr<Registration>> registrations;
+    std::vector<std::size_t> workerToSender;
+    std::vector<std::deque<SealedGroup>> sendTaskQueue;
+    std::deque<Sender> senders;
+    std::mutex control;
+    std::condition_variable changed;
+    std::size_t ready{};
+    bool alarm{};
+    std::atomic<bool> running{false};
 
-    // Consume assigned Workers in ring order. Post each group, make the SQ writes visible,
-    // then ring each affected QP once. Advance head when the group can be reused.
+    ~CpuProviderImpl();
+    Status Start(const IoLimits&, const ConnectionOptions&, const BufferLayout&);
+    bool Stop() noexcept;
+    Status Connect(const ConnectionSpec&, Connection&);
+    std::shared_ptr<Connection> Find(ConnectionId);
+    // Each Worker ring is consumed by exactly one sender. CQ polls retire local SQ entries.
     void SenderLooper(std::size_t sender);
-
-    // Poll the QPs for one Worker, reclaim hardware SQ entries and report CQE failures.
-    // A local completion does not settle a business command.
     void CQELooper(WorkerId);
-
-    // Schedule the underlying QP error transition for the specified path.
-    Status EnqueueQPError(PathId);
-
-    // Post the prepacked SQE. Report an insertion failure in its paired response slot.
-    Status PostSQE(PathId, const SGEBuffer&);
-
-    // Notify the device that the selected QP has new entries after the group barrier.
-    Status RingDoorbell(PathId);
-
-    // Write the confirmed error to the command slot in the paired response group.
-    void WriteFailure(WRGroupId wrGroup, SlotId, StatusCode);
+    void Send(const SealedGroup&, Sender&, bool invalid) noexcept;
+    void Submit(const Chain&, WRGroupId, const SlotId*, cpu::Packet*) noexcept;
+    void Finish(Path&, std::size_t, WriteRsp&, bool received) noexcept;
+    void ReportFault(Path&) noexcept;
+    void FinishDrain(Path&) noexcept;
+    bool Close(Path&) noexcept;
+    bool Poll(Path&) noexcept;
 };
 
 }  // namespace kvclient

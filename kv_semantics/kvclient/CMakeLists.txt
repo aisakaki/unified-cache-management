@@ -87,7 +87,7 @@ endif()
 
 kvclient_module(instance "" kv_client_instance.h)
 
-# All checks compile to objects. No module definitions or runtime dependencies are required.
+# Keep compile-time ownership and northbound API checks independent of the library.
 if(KVCLIENT_MODULE STREQUAL "all")
     add_library(kvclient_contracts OBJECT tests/contracts.cc tests/northbound.cc)
     target_include_directories(kvclient_contracts PRIVATE src)
@@ -95,9 +95,31 @@ if(KVCLIENT_MODULE STREQUAL "all")
     set_target_properties(kvclient_contracts PROPERTIES UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
 endif()
 
+option(KVCLIENT_ENABLE_CPU_ROCE "Build the Linux libibverbs CPU-RoCE driver" OFF)
 # Compile the shared wire protocol with this target's isolated 16-byte SDK.
 set(buffer_codec_sources src/buffer/kv_codec.cc ../src/trans/proto/kv_protocol.cc)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
     set_property(SOURCE ../src/trans/proto/kv_protocol.cc APPEND PROPERTY
                  COMPILE_OPTIONS -Wno-error=attributes)
+endif()
+set(cpu_sources
+    src/provider/cpu/cpu_provider.cc
+    src/provider/cpu/connection.cc
+    src/provider/cpu/send.cc
+    src/provider/cpu/roce_wire.cc
+    src/provider/cpu/roce_tcp_channel.cc)
+if(KVCLIENT_ENABLE_CPU_ROCE)
+    find_path(IBVERBS_INCLUDE_DIR infiniband/verbs.h REQUIRED)
+    find_library(IBVERBS_LIBRARY NAMES ibverbs REQUIRED)
+    set(cpu_device src/provider/cpu/verbs_device.cc)
+else()
+    set(cpu_device src/provider/cpu/no_verbs.cc)
+endif()
+
+include(CTest)
+if(BUILD_TESTING OR KVCLIENT_MODULE STREQUAL "all")
+    find_package(Threads REQUIRED)
+endif()
+if(BUILD_TESTING)
+    include(tests/modules.cmake)
 endif()
