@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include <limits>
 #include "aiv_roce_provider_impl.h"
 #include "device/in_die.h"
 #include "provider/roce_connect.h"
@@ -14,6 +15,8 @@ bool AivRoceProviderImpl::Connection::Close() noexcept
         if (path.queue && !path.queue->Close()) { return false; }
         path.queue.reset();
     }
+    if (statesRegion && !statesRegion->Deregister()) { return false; }
+    statesRegion.reset();
     return Release(MemType::Mirror, states) && Release(MemType::Share, notices);
 }
 
@@ -22,7 +25,16 @@ AivRoceProviderImpl::Connection::~Connection() { Close(); }
 Status AivRoceProviderImpl::MapCommunicationResources(Connection& c)
 {
     const auto n = c.paths.size();
-    auto status = Allocate(n * sizeof(QueueState), MemType::Mirror, c.states);
+    if (!n || n > std::numeric_limits<std::size_t>::max() / sizeof(QueueState) ||
+        n > std::numeric_limits<std::size_t>::max() / (kWindow * kSgeBufferPayloadBytes)) {
+        return {StatusCode::RESOURCE_BUSY, {}};
+    }
+    const auto stateBytes = n * sizeof(QueueState);
+    const auto stagingBytes = n * kWindow * kSgeBufferPayloadBytes;
+    if (stateBytes > std::numeric_limits<std::size_t>::max() - stagingBytes) {
+        return {StatusCode::RESOURCE_BUSY, {}};
+    }
+    auto status = Allocate(stateBytes + stagingBytes, MemType::Mirror, c.states);
     if (!status.ok()) { return status; }
     status = Allocate(n * sizeof(Notice), MemType::Share, c.notices);
     if (!status.ok()) { return status; }
@@ -36,9 +48,16 @@ Status AivRoceProviderImpl::MapCommunicationResources(Connection& c)
         }
         initial[i].queue = hardware;
         initial[i].notice = reinterpret_cast<uint64_t>(c.notices.deviceAddr) + i * sizeof(Notice);
-        initial[i].lkey = ports[c.port].send->lkey;
+        initial[i].payloadBase = reinterpret_cast<uint64_t>(c.states.deviceAddr) + stateBytes +
+                                 i * kWindow * kSgeBufferPayloadBytes;
     }
-    if (!CopyToDevice(c.states.deviceAddr, initial, n * sizeof(QueueState))) {
+    status = ports[c.port].device->Register(
+        {kv::MemoryType::DEVICE, reinterpret_cast<uint64_t>(c.states.deviceAddr),
+         stateBytes + stagingBytes, context.device},
+        c.statesRegion);
+    if (!status.ok()) { return status; }
+    for (std::size_t i = 0; i < n; ++i) { initial[i].lkey = c.statesRegion->lkey; }
+    if (!CopyToDevice(c.states.deviceAddr, initial, stateBytes)) {
         return {StatusCode::IO_ERROR, {}};
     }
     auto* entry = static_cast<ConnectionEntry*>(directory.hostAddr) + c.id;

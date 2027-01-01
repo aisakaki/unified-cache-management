@@ -241,7 +241,9 @@ if(BUILD_UNIT_TESTS)
         endif()
     endforeach()
     add_test(NAME kvclient_runtime_aiv_roce COMMAND kvclient_runtime_aiv_roce)
-    set_tests_properties(kvclient_runtime_aiv_roce PROPERTIES LABELS aiv_roce TIMEOUT 90)
+    add_test(NAME kvclient_aiv_payload_reuse COMMAND kvclient_aiv_payload_reuse)
+    set_tests_properties(kvclient_runtime_aiv_roce kvclient_aiv_payload_reuse
+                         PROPERTIES LABELS aiv_roce TIMEOUT 90)
 
     kvclient_test(runtime_control)
     kvclient_test(runtime_storage)

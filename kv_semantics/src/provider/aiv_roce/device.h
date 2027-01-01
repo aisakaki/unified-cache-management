@@ -45,6 +45,9 @@ constexpr std::uint32_t kRingIdlePolls = 10000;
 struct alignas(64) QueueState {
     InDieQueue queue;
     std::uint64_t notice;
+    // One kWindow-sized command-image ring per QP. The NIC reads this staging
+    // area after the doorbell, so the producer ring may be reused immediately.
+    std::uint64_t payloadBase;
     std::uint64_t nextDirty;
     std::uint32_t lkey;
     std::uint32_t posted;

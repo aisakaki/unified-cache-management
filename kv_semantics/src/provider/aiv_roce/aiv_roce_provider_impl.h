@@ -40,6 +40,7 @@ struct AivRoceProviderImpl {
         NegotiatedPath limits;
         std::size_t maxTransfer{};
         MemAddr states{};
+        std::unique_ptr<aiv_roce::Region> statesRegion;
         MemAddr notices{};
         bool published{};
         bool Close() noexcept;

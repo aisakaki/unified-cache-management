@@ -163,6 +163,10 @@ AIV_FN bool Step(AIV_GM AivRing* ring, uint64_t table, InDieIo& io)
             continue;
         }
         auto* path = reinterpret_cast<StatePtr>(queues) + qp;
+        if (!path->payloadBase) {
+            Fail(address, io);
+            continue;
+        }
         if (path->posted - path->retired >= kWindow) {
             // A group may itself exceed the SQ. Submit its prefix before polling.
             Flush(dirty, io);
@@ -177,8 +181,10 @@ AIV_FN bool Step(AIV_GM AivRing* ring, uint64_t table, InDieIo& io)
             ++path->unsignaled == kWindow || Read<uint8_t>(sge + hostwire::kSignal) != 0;
         if (signal) { path->unsignaled = 0; }
         path->response[path->posted % kWindow] = address;
-        WriteSend(LoadQueue(path), path->posted, sge + kSgeBufferPayloadOffset, bytes, path->lkey,
-                  signal);
+        const auto staging =
+            path->payloadBase + uint64_t{path->posted & (kWindow - 1)} * kSgeBufferPayloadBytes;
+        CopyPayload(staging, sge + kSgeBufferPayloadOffset, bytes, io);
+        WriteSend(LoadQueue(path), path->posted, staging, bytes, path->lkey, signal);
         ++path->posted;
     }
     Flush(dirty, io);

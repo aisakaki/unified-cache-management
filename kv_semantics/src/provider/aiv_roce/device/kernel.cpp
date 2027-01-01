@@ -24,10 +24,13 @@ __aicore__ inline void AivSender::Run(__gm__ AivRing* rings, std::size_t count,
 {
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> scratch;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> copy;
     pipe.InitBuffer(scratch, sizeof(RingPosition));
+    pipe.InitBuffer(copy, kSgeBufferPayloadBytes);
     auto wide = scratch.Get<uint64_t>();
     auto word = scratch.Get<uint32_t>();
-    aiv_roce::InDieIo io{wide, word, 0};
+    auto bytes = copy.Get<uint8_t>();
+    aiv_roce::InDieIo io{wide, word, bytes, 0};
     // Successive launches need not occupy the same physical core.
     SyncCache();
     aiv_roce::RunCore(rings, static_cast<uint32_t>(count), resources.qpTable, io);

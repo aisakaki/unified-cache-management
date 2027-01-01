@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#if !defined(KVCLIENT_AIV_DEVICE) && !defined(__CCE_AICORE__)
+#include <cstring>
+#endif
+
 #include "in_die_types.h"
 
 #if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
@@ -21,6 +25,7 @@ struct InDieIo {
 #if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
     AscendC::LocalTensor<uint64_t>& doorbell;
     AscendC::LocalTensor<uint32_t>& record;
+    AscendC::LocalTensor<uint8_t>& copy;
     uint32_t eventId;
 #endif
 };
@@ -79,6 +84,29 @@ KVCLIENT_IN_DIE_FN void Publish(uint64_t address, T value, InDieIo& io)
 }
 
 }  // namespace in_die_detail
+
+// The ring image is producer-owned only until this copy completes. The
+// staging slot is indexed by the SQ producer and is held until a signaled CQE
+// retires it, so this copy does not require a CQE for every WQE.
+KVCLIENT_IN_DIE_FN void CopyPayload(uint64_t destination, uint64_t source, uint32_t bytes,
+                                    InDieIo& io)
+{
+#if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
+    AscendC::GlobalTensor<uint8_t> src;
+    AscendC::GlobalTensor<uint8_t> dst;
+    src.SetGlobalBuffer(reinterpret_cast<KVCLIENT_IN_DIE_GM uint8_t*>(source));
+    dst.SetGlobalBuffer(reinterpret_cast<KVCLIENT_IN_DIE_GM uint8_t*>(destination));
+    const AscendC::DataCopyExtParams params{1, bytes, 0, 0, 0};
+    const AscendC::DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+    AscendC::DataCopyPad(io.copy, src, params, pad);
+    AscendC::PipeBarrier<PIPE_MTE2>();
+    AscendC::DataCopyPad(dst, io.copy, params);
+    AscendC::PipeBarrier<PIPE_MTE3>();
+#else
+    (void)io;
+    std::memcpy(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes);
+#endif
+}
 
 // Validate once before publishing this QP. The single-SGE RC layout fits one
 // cache line. Keep SQ and CQ dimensions independent of the client credit limit.

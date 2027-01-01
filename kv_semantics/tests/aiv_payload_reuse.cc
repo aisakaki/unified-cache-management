@@ -25,6 +25,13 @@ uint32_t Cid(const kvclient::cpu_roce::Packet& packet)
     return word >> 16;
 }
 
+uint32_t Cid(const std::byte* payload)
+{
+    uint32_t word{};
+    std::memcpy(&word, payload, sizeof(word));
+    return word >> 16;
+}
+
 }  // namespace
 
 int main()
@@ -32,10 +39,15 @@ int main()
     kvclient::aiv_roce::AivAppliance fixture;
     std::array<Observation, 4> seen{};
     std::atomic<unsigned> published{0};
+    const std::byte* heldSource = nullptr;
+    uint32_t heldCid = 0;
     fixture.observeHeld = [&](const kvclient::cpu_roce::Packet* packets, unsigned count) {
         REQUIRE(count == published + 1 && count <= seen.size());
         const auto& first = packets[0];
         const auto& last = packets[count - 1];
+        if (heldSource) { REQUIRE(Cid(heldSource) == heldCid); }
+        heldSource = first.bytes;
+        heldCid = Cid(first);
         seen[count - 1] = {Cid(first), Cid(last), first.bytes == last.bytes};
         published = count;
     };
@@ -63,7 +75,10 @@ int main()
     }
     REQUIRE(seen[0].firstCid == 1 && seen[1].firstCid == 1 && seen[2].firstCid == 1);
     REQUIRE(!seen[1].samePayload && !seen[2].samePayload);
-    REQUIRE(seen[3].samePayload && seen[3].firstCid == 4);
+    // The first source image remains intact while later WQEs are submitted.
+    // Staging gives each posted WQE its own source slot, so the fourth batch
+    // must not alias the first image even though the SQ ring head advances.
+    REQUIRE(!seen[3].samePayload && seen[3].firstCid == 1);
     REQUIRE(!fixture.peer.commands && !fixture.peer.replies && !fixture.acknowledgments);
     for (auto id : ids) { REQUIRE(!sdk.Check(id)); }
     std::fflush(stdout);

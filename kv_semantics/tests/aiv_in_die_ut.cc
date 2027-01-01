@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include <array>
 #include <initializer_list>
 #include <type_traits>
 #include "provider/aiv_roce/device/in_die.h"
@@ -184,6 +185,23 @@ void CheckWrapping()
     REQUIRE(PollSend(q, 127, out) && out.index == 127 && out.qpn == q.qpn);
 }
 
+void CheckPayloadCopy()
+{
+    std::array<std::byte, 64> source{};
+    std::array<std::byte, 64> destination{};
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<std::byte>(i + 1);
+        destination[i] = std::byte{0x7f};
+    }
+    InDieIo io{};
+    CopyPayload(reinterpret_cast<uint64_t>(destination.data()),
+                reinterpret_cast<uint64_t>(source.data()), 37, io);
+    for (std::size_t i = 0; i < 37; ++i) { REQUIRE(destination[i] == source[i]); }
+    for (std::size_t i = 37; i < destination.size(); ++i) {
+        REQUIRE(destination[i] == std::byte{0x7f});
+    }
+}
+
 }  // namespace
 
 int main()
@@ -192,4 +210,5 @@ int main()
     CheckSendBatch();
     CheckCompletions();
     CheckWrapping();
+    CheckPayloadCopy();
 }
