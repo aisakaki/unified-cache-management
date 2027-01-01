@@ -96,6 +96,83 @@ Status CpuRoceProvider::AsyncSend(const SealedGroup& group, const MemAddr& mirro
     return invalid ? Status{StatusCode::INVALID_ARGUMENT, {}} : Status::OK();
 }
 
+void CpuRoceProviderImpl::RemoveAbortPending(Path& path, std::size_t index) noexcept
+{
+    path.abortPending.erase(
+        std::remove_if(path.abortPending.begin(), path.abortPending.end(),
+                       [index](const Path::AbortPending& pending) { return pending.index == index; }),
+        path.abortPending.end());
+}
+
+void CpuRoceProviderImpl::PumpAborts(Connection& connection, Path& path) noexcept
+{
+    while (!path.abortPending.empty() && path.abortOutstanding < kMaxAbortInflight) {
+        const auto pending = path.abortPending.front();
+        if (pending.targetQp >= connection.paths.size()) {
+            path.abortPending.pop_front();
+            continue;
+        }
+        auto& command = responses[pending.index];
+        auto& targetPath = connection.paths[pending.targetQp];
+        if (!command.submitted || !command.abortRequested || command.abortPosted) {
+            path.abortPending.pop_front();
+            continue;
+        }
+        if (targetPath.state != Path::State::Active || path.state != Path::State::Active) {
+            command.abortFailed = true;
+            path.abortPending.pop_front();
+            continue;
+        }
+        if (std::chrono::steady_clock::now() >= command.abortDeadline) {
+            command.abortFailed = true;
+            path.abortPending.pop_front();
+            continue;
+        }
+        if (path.posted - path.retired >= cpu_roce::kSqDepth) { break; }
+        auto& control = path.nextToken;
+        if (++control == 0) { ++control; }
+        const auto controlCid = control;
+        const auto group = static_cast<WRGroupId>(pending.index / layout.sgesPerGroup);
+        const auto slot = static_cast<SlotId>(pending.index % layout.sgesPerGroup);
+        auto& response = Receiving(layout, group).slots[slot];
+        alignas(std::uint32_t) std::array<std::byte, kAbortBytes> bytes{};
+        const auto replyAddress = reinterpret_cast<std::uintptr_t>(Reply(response));
+        if (!PackAbort(bytes.data(), controlCid, command.token, pending.targetQp, replyAddress,
+                       command.replyRkey)) {
+            command.abortFailed = true;
+            path.abortPending.pop_front();
+            continue;
+        }
+        const auto sequence = ++path.posted;
+        const auto sq = sequence % cpu_roce::kSqDepth;
+        // A normal SEND can have retired locally while its WriteRsp is still
+        // pending. Its path.sq entry is retained for late-response and drain
+        // handling, but the SQ position is reusable after retired advanced.
+        // Only an Abort SEND occupying this sequence slot blocks reuse.
+        if (path.abortSq[sq]) {
+            --path.posted;
+            break;
+        }
+        command.abortControlCid = controlCid;
+        command.abortPosted = true;
+        path.abortSq[sq] = pending.index + 1;
+        path.abortCid[sq] = controlCid;
+        cpu_roce::Packet packet{sequence, kAbortBytes, true, bytes.data()};
+        if (path.queue->Post(&packet, 1) != 1) {
+            path.abortSq[sq] = 0;
+            path.abortCid[sq] = 0;
+            --path.posted;
+            command.abortPosted = false;
+            command.abortFailed = true;
+            path.abortPending.pop_front();
+            ReportFault(path);
+            continue;
+        }
+        ++path.abortOutstanding;
+        path.abortPending.pop_front();
+    }
+}
+
 Status CpuRoceProvider::AbortCommand(PathId id, WRGroupId group, SlotId slot) noexcept
 {
     auto& state = *impl_;
@@ -121,61 +198,35 @@ Status CpuRoceProvider::AbortCommand(PathId id, WRGroupId group, SlotId slot) no
 
     const auto now = std::chrono::steady_clock::now();
     if (command.abortRequested) {
-        if (targetPath.state != CpuRoceProviderImpl::Path::State::Active ||
-            path.state != CpuRoceProviderImpl::Path::State::Active || command.abortFailed) {
-            return {StatusCode::IO_ERROR, {}};
-        }
-        if (IsAbortAck(response, command.token)) {
+        state.PumpAborts(*connection, path);
+        if (IsAbortAck(response, command.token) && !command.abortFailed) {
+            if (command.abortPosted && path.abortOutstanding) { --path.abortOutstanding; }
+            command.abortPosted = false;
             state.Finish(targetPath, index, response, true);
+            state.PumpAborts(*connection, path);
             return Status::OK();
         }
         if (now >= command.abortDeadline) {
             command.abortFailed = true;
+            state.RemoveAbortPending(path, index);
+            if (command.abortPosted && path.abortOutstanding) {
+                --path.abortOutstanding;
+                command.abortPosted = false;
+            }
             return {StatusCode::TIMEOUT, {}};
+        }
+        if (command.abortFailed || targetPath.state != CpuRoceProviderImpl::Path::State::Active ||
+            path.state != CpuRoceProviderImpl::Path::State::Active) {
+            if (!command.abortPosted) { state.RemoveAbortPending(path, index); }
+            return {StatusCode::IO_ERROR, {}};
         }
         return {StatusCode::IN_PROGRESS, {}};
     }
-    if (command.abortFailed || targetPath.state != CpuRoceProviderImpl::Path::State::Active ||
-        path.state != CpuRoceProviderImpl::Path::State::Active) {
-        return {StatusCode::IO_ERROR, {}};
-    }
-    if (path.posted - path.retired >= cpu_roce::kSqDepth) {
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
-
-    auto& control = path.nextToken;
-    if (++control == 0) { ++control; }
-    const auto controlCid = control;
-    alignas(std::uint32_t) std::array<std::byte, kAbortBytes> bytes{};
-    const auto replyAddress = reinterpret_cast<std::uintptr_t>(Reply(response));
-    if (!PackAbort(bytes.data(), controlCid, command.token, id.qpId, replyAddress,
-                   command.replyRkey)) {
-        command.abortFailed = true;
-        return {StatusCode::INVALID_ARGUMENT, {}};
-    }
-    const auto sequence = ++path.posted;
-    const auto sq = sequence % cpu_roce::kSqDepth;
-    if (path.sq[sq] || path.abortSq[sq]) {
-        --path.posted;
-        command.abortFailed = true;
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
     command.abortRequested = true;
-    command.abortControlCid = controlCid;
+    command.abortPosted = false;
     command.abortDeadline = now + state.options.rdmaTimeout;
-    path.abortSq[sq] = index + 1;
-    path.abortCid[sq] = controlCid;
-    cpu_roce::Packet packet{sequence, kAbortBytes, true, bytes.data()};
-    const auto accepted = path.queue->Post(&packet, 1);
-    if (accepted != 1) {
-        path.abortSq[sq] = 0;
-        path.abortCid[sq] = 0;
-        --path.posted;
-        command.abortRequested = false;
-        command.abortFailed = true;
-        state.ReportFault(path);
-        return {StatusCode::IO_ERROR, {}};
-    }
+    path.abortPending.push_back({index, id.qpId});
+    state.PumpAborts(*connection, path);
     return {StatusCode::IN_PROGRESS, {}};
 }
 
@@ -304,6 +355,7 @@ StatusCode CpuRoceProvider::AcquireCommandResources(PathId id, const SlotKey& sl
     const auto port = connection->port;
     keys.replyRkey = response.replyRkey = state.ports[port].replies->rkey;
     response.abortRequested = false;
+    response.abortPosted = false;
     response.abortFailed = false;
     response.abortLateReply = false;
     response.abortLateMarker = 0;
@@ -411,6 +463,7 @@ void CpuRoceProviderImpl::Finish(Path& path, std::size_t index, WriteRsp& slot,
     command.pinned.clear();
     command.submitted = false;
     command.abortRequested = false;
+    command.abortPosted = false;
     command.abortFailed = false;
     command.abortLateReply = false;
     command.abortLateMarker = 0;
@@ -442,7 +495,13 @@ bool CpuRoceProvider::TryConfirm(WRGroupId group, SlotId slot, PathId id) noexce
     if (command.abortRequested) {
         if (IsAbortAck(response, command.token) && !command.abortFailed &&
             path.state == CpuRoceProviderImpl::Path::State::Active) {
+            auto& controlPath = connection->paths[connection->adminQp ? 0 : id.qpId];
+            if (command.abortPosted && controlPath.abortOutstanding) {
+                --controlPath.abortOutstanding;
+            }
+            command.abortPosted = false;
             state.Finish(path, index, response, true);
+            state.PumpAborts(*connection, controlPath);
             return true;
         }
         const auto marker = ReplyMarker(response);
@@ -453,7 +512,14 @@ bool CpuRoceProvider::TryConfirm(WRGroupId group, SlotId slot, PathId id) noexce
             command.abortLateMarker = marker;
         }
         if (path.drained->load(std::memory_order_acquire)) {
+            auto& controlPath = connection->paths[connection->adminQp ? 0 : id.qpId];
+            if (!command.abortPosted) { state.RemoveAbortPending(controlPath, index); }
+            if (command.abortPosted && controlPath.abortOutstanding) {
+                --controlPath.abortOutstanding;
+            }
+            command.abortPosted = false;
             state.Finish(path, index, response, false);
+            state.PumpAborts(*connection, controlPath);
         }
         return true;
     }
@@ -497,6 +563,10 @@ void CpuRoceProviderImpl::FinishDrain(Path& path) noexcept
             const auto entry = path.abortSq[i] - 1;
             if (responses[entry].abortControlCid == path.abortCid[i]) {
                 responses[entry].abortFailed = true;
+                if (responses[entry].abortPosted && path.abortOutstanding) {
+                    --path.abortOutstanding;
+                }
+                responses[entry].abortPosted = false;
             }
             path.abortSq[i] = 0;
             path.abortCid[i] = 0;
@@ -574,6 +644,10 @@ bool CpuRoceProviderImpl::Poll(Path& path) noexcept
         } else if (abortEntry) {
             if (responses[abortEntry - 1].abortControlCid == path.abortCid[sq]) {
                 responses[abortEntry - 1].abortFailed = true;
+                if (responses[abortEntry - 1].abortPosted && path.abortOutstanding) {
+                    --path.abortOutstanding;
+                }
+                responses[abortEntry - 1].abortPosted = false;
             }
             path.abortSq[sq] = 0;
             path.abortCid[sq] = 0;

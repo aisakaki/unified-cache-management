@@ -31,6 +31,7 @@ public:
 
     std::uint16_t Port() const;
     void ReleaseReply();
+    void ReleaseAbortAck();
 
     std::atomic<Fault> next{Fault::None};
     std::atomic<std::uint32_t> nextEvent{UINT32_MAX};
@@ -40,6 +41,9 @@ public:
     std::atomic<bool> holdDrain{false};
     std::atomic<bool> holdSendCompletions{false};
     std::atomic<bool> holdPostReturn{false};
+    std::atomic<bool> holdAbortAck{false};
+    // Stall this many ordinary IO packets without publishing a reply.
+    std::atomic<unsigned> stallCommands{0};
     // Suppress the abort ACK to exercise the client's QP-error fallback.
     std::atomic<bool> dropAbortAck{false};
     std::atomic<unsigned> handshakes{0};

@@ -22,6 +22,7 @@
 namespace kvclient {
 
 struct CpuRoceProviderImpl {
+    static constexpr std::size_t kMaxAbortInflight = 16;
     struct Port {
         SourceEndpoint source;
         std::shared_ptr<cpu_roce::Device> device;
@@ -38,7 +39,8 @@ struct CpuRoceProviderImpl {
         std::uint16_t token{};  // Set by the Worker before Seal, independent of the send image.
         std::uint32_t replyRkey{};
         bool submitted{};       // Protected by Connection::lock after Seal.
-        bool abortRequested{};  // An abort SEND is outstanding for this command.
+        bool abortRequested{};  // An abort request is queued or outstanding.
+        bool abortPosted{};     // The F5 SEND has been accepted by the control QP.
         bool abortFailed{};     // The abort SEND failed and QP recovery is required.
         bool abortLateReply{};  // A normal reply arrived before the abort ACK.
         std::uint32_t abortLateMarker{};
@@ -64,6 +66,12 @@ struct CpuRoceProviderImpl {
         // Values use the same response-index-plus-one encoding as sq[].
         std::array<std::size_t, cpu_roce::kSqDepth> abortSq{};
         std::array<std::uint16_t, cpu_roce::kSqDepth> abortCid{};
+        struct AbortPending {
+            std::size_t index{};
+            QpId targetQp{};
+        };
+        std::deque<AbortPending> abortPending;
+        std::size_t abortOutstanding{};
         std::bitset<cpu_roce::kSqDepth> errors;
         std::shared_ptr<std::atomic<bool>> drained{std::make_shared<std::atomic<bool>>(false)};
     };
@@ -140,6 +148,8 @@ struct CpuRoceProviderImpl {
                 StatusCode failure = StatusCode::CONNECTION_ERROR) noexcept;
     void ReportFault(Path&) noexcept;
     void FinishDrain(Path&) noexcept;
+    void PumpAborts(Connection&, Path&) noexcept;
+    void RemoveAbortPending(Path&, std::size_t) noexcept;
     bool Close(Path&) noexcept;
     bool Poll(Path&) noexcept;
 };

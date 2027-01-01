@@ -339,6 +339,139 @@ void AbortAckDropsLateReply()
     REQUIRE(sdk->Shutdown().ok());
 }
 
+void AbortAckPendingHoldsWriteRspAndCredits()
+{
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M900";
+    config.attrs["admin.qp"] = "1";
+    config.attrs["max.inflight.wqe"] = "1";
+    config.attrs["max.inflight.node"] = "1";
+    config.attrs["qp.max.inflight.io"] = "1";
+    REQUIRE(sdk->Init(config).ok());
+    TaskId first, second;
+
+    // Hold the original WriteRsp and the Abort ACK. With one WQE, one QP
+    // inflight slot and one node credit, the second request must stay queued.
+    peer.next = Fault::HoldReply;
+    peer.holdAbortAck = true;
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(1)}, first).ok());
+    Until([&] { return peer.abortRequests == 1 && peer.abortAcks == 0; });
+    REQUIRE(!sdk->Check(first));
+    REQUIRE(peer.commands == 2 && peer.replies == 0 && peer.drainSignals == 0);
+
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(2)}, second).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE(!sdk->Check(second));
+    REQUIRE(peer.commands == 2 && peer.replies == 0 && peer.drainSignals == 0);
+
+    peer.ReleaseAbortAck();
+    const auto failure = Wait(*sdk, first, StatusCode::PARTIAL_FAILED);
+    REQUIRE(failure.entryStatus.size() == 1 &&
+            failure.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+    REQUIRE(peer.abortAcks == 1 && peer.drainSignals == 0 && !peer.failedQueues);
+    peer.ReleaseReply();
+
+    // The queued request can post only after the first WriteRsp is settled and
+    // its WQE, QP and node credits have been returned.
+    REQUIRE(Wait(*sdk, second).queryResult->matchedKeyCount == 0);
+    REQUIRE(peer.commands == 3 && peer.replies == 1 && peer.drainSignals == 0);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
+void MultipleTimeoutsQueueAborts()
+{
+    constexpr unsigned count = 17;  // One beyond the per-QP Abort limit of 16.
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M900";
+    config.attrs["admin.qp"] = "1";
+    config.attrs["batch.io.num"] = "1";
+    config.attrs["max.inflight.wqe"] = std::to_string(count);
+    config.attrs["max.inflight.node"] = std::to_string(count);
+    config.attrs["qp.max.inflight.io"] = std::to_string(count);
+    REQUIRE(sdk->Init(config).ok());
+
+    peer.stallCommands = count;
+    peer.holdAbortAck = true;
+    std::vector<TaskId> tasks;
+    tasks.reserve(count);
+    for (unsigned i = 0; i < count; ++i) {
+        TaskId id;
+        REQUIRE(sdk->QueryAsync("demo", {MakeKey(i + 1)}, id).ok());
+        tasks.push_back(id);
+    }
+    Until([&] { return peer.commands == count; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Until([&] { return peer.abortRequests == 16; });
+    REQUIRE(peer.commands == count + 16 && peer.abortAcks == 0 &&
+            peer.drainSignals == 0 && !peer.failedQueues);
+    REQUIRE(!sdk->Check(tasks.front()));
+    for (unsigned i = 0; i < 16; ++i) { peer.ReleaseAbortAck(); }
+    Until([&] { return peer.abortRequests == count; });
+    REQUIRE(peer.abortAcks == 16 && peer.drainSignals == 0);
+    peer.ReleaseAbortAck();
+
+    for (const auto id : tasks) {
+        const auto result = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
+        REQUIRE(result.entryStatus.size() == 1 &&
+                result.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+    }
+    REQUIRE(peer.abortAcks == count && peer.commands == 2 * count &&
+            peer.drainSignals == 0 && !peer.failedQueues);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
+void SqFullQueuesAbortsWithoutDrain()
+{
+    constexpr unsigned count = 128;  // Fill the data QP SQ exactly.
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M800";
+    config.attrs.erase("admin.qp");
+    config.attrs["batch.io.num"] = "1";
+    config.attrs["sge.group.capacity"] = std::to_string(count);
+    config.attrs["max.inflight.wqe"] = std::to_string(count);
+    config.attrs["max.inflight.node"] = std::to_string(count);
+    config.attrs["qp.max.inflight.io"] = std::to_string(count);
+    REQUIRE(sdk->Init(config).ok());
+
+    // Keep all ordinary replies absent and hold the only signaled SEND CQE. The
+    // data SQ is therefore full when the response scanner starts timing out.
+    peer.stallCommands = count;
+    peer.holdSendCompletions = true;
+    peer.holdAbortAck = true;
+    TaskId id;
+    std::vector<CacheKey> keys;
+    keys.reserve(count);
+    for (unsigned i = 0; i < count; ++i) { keys.push_back(MakeKey(i + 1)); }
+    REQUIRE(sdk->QueryAsync("demo", keys, id).ok());
+    Until([&] { return peer.commands == count; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    REQUIRE(peer.abortRequests == 0 && peer.sentCompletions == 0 && peer.drainSignals == 0 &&
+            !peer.failedQueues && !sdk->Check(id));
+
+    // Once the local CQE retires the full SQ, the pending Abort queue is pumped.
+    peer.holdSendCompletions = false;
+    Until([&] { return peer.sentCompletions == 1 && peer.abortRequests == 16; });
+    for (unsigned i = 0; i < count; ++i) {
+        Until([&] { return peer.abortRequests >= i + 1; });
+        peer.ReleaseAbortAck();
+        Until([&] { return peer.abortAcks >= i + 1; });
+    }
+    const auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
+    REQUIRE(failure.entryStatus.size() == count);
+    for (const auto& entry : failure.entryStatus) {
+        REQUIRE(entry.code == StatusCode::CQE_IO_TIMEOUT);
+    }
+    REQUIRE(peer.abortRequests == count && peer.abortAcks == count &&
+            peer.commands == 2 * count && peer.drainSignals == 0 && !peer.failedQueues);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
 void AbortNoAckFallsBackToReconnect()
 {
     CpuRoceAppliance peer;
@@ -356,6 +489,8 @@ void AbortNoAckFallsBackToReconnect()
     REQUIRE(sdk->QueryAsync("demo", {MakeKey(1)}, id).ok());
     Until([&] { return peer.commands == 1; });
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Until([&] { return peer.abortRequests == 1; });
+    REQUIRE(peer.drainSignals == 0);
     const auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
     REQUIRE(failure.entryStatus.size() == 1 &&
             failure.entryStatus[0].code == StatusCode::CONNECTION_ERROR);
@@ -609,6 +744,9 @@ int main()
     RejectedSignal();
     Recovery();
     AbortAckDropsLateReply();
+    AbortAckPendingHoldsWriteRspAndCredits();
+    MultipleTimeoutsQueueAborts();
+    SqFullQueuesAbortsWithoutDrain();
     AbortNoAckFallsBackToReconnect();
     AbortM800UsesDataQp();
     ConcurrentRings();

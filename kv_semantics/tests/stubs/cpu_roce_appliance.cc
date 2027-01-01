@@ -135,8 +135,30 @@ struct CpuRoceAppliance::Impl {
         Packet packet;
         bool canceled{};
     };
+    struct AbortPending {
+        unsigned domain, qpIndex;
+        std::uint16_t target;
+        std::uint32_t rkey;
+        std::uint64_t address;
+    };
     std::optional<Pending> held;
+    std::deque<AbortPending> aborts;
     std::array<std::byte, kMaxRequest> heldBytes{};
+
+    void AcknowledgeAbort(const AbortPending& pending)
+    {
+        auto* reply = Resolve(pending.domain, pending.rkey, pending.address, 16);
+        auto* marker = reinterpret_cast<std::uint32_t*>(reply + 12);
+        if (__atomic_load_n(marker, __ATOMIC_ACQUIRE) != 0) { return; }
+        if (held && (Word(held->packet.bytes) >> 16) == pending.target) {
+            held->canceled = true;
+        }
+        const std::uint32_t header[3] = {0, 0, 0};
+        std::memcpy(reply, header, sizeof(header));
+        __atomic_store_n(marker, htole32((kTimeout << 17) | pending.target),
+                         __ATOMIC_RELEASE);
+        ++owner.abortAcks;
+    }
 
     void Listen(std::uint16_t ioqDepth)
     {
@@ -210,20 +232,16 @@ struct CpuRoceAppliance::Impl {
             owner.lastAbortQp = qpIndex;
             const auto address = Address(bytes + 12);
             REQUIRE(address && address % 4 == 0);
-            auto* reply = Resolve(domain, Word(bytes + 20), address, 16);
-            auto* marker = reinterpret_cast<std::uint32_t*>(reply + 12);
             ++owner.abortRequests;
             // Suppress the ACK to exercise the client fallback path.
             if (owner.dropAbortAck.exchange(false)) { return; }
-            // A normal reply won the race. Keep its terminal result intact.
-            if (__atomic_load_n(marker, __ATOMIC_ACQUIRE) != 0) { return; }
-            if (held && (Word(held->packet.bytes) >> 16) == target) {
-                held->canceled = true;
+            const AbortPending pending{domain, qpIndex, static_cast<std::uint16_t>(target),
+                                       Word(bytes + 20), address};
+            if (owner.holdAbortAck.load(std::memory_order_acquire)) {
+                aborts.push_back(pending);
+                return;
             }
-            const std::uint32_t header[3] = {0, 0, 0};
-            std::memcpy(reply, header, sizeof(header));
-            __atomic_store_n(marker, htole32((kTimeout << 17) | target), __ATOMIC_RELEASE);
-            ++owner.abortAcks;
+            AcknowledgeAbort(pending);
             return;
         }
         const bool data = op == kStore || op == kLoad;
@@ -337,6 +355,11 @@ struct LoopQueue final : Queue {
             if (lastCid == UINT16_MAX && cid == 1) { ++stats.cidWraps; }
             lastCid = cid;
             const auto fault = failChain ? Fault::FailedChain : stats.next.exchange(Fault::None);
+            bool stall = fault == Fault::Stall;
+            if (!stall && stats.stallCommands.load(std::memory_order_relaxed)) {
+                --stats.stallCommands;
+                stall = true;
+            }
             stats.lastSendBytes = static_cast<unsigned>(packet.size);
             ++stats.commands;
             if (fault == Fault::RejectPost) { return static_cast<int>(i); }
@@ -356,7 +379,7 @@ struct LoopQueue final : Queue {
                 peer.held = Peer::Pending{domain, number, qpIndex, packet};
                 std::memcpy(peer.heldBytes.data(), packet.bytes, packet.size);
                 peer.held->packet.bytes = peer.heldBytes.data();
-            } else if (fault != Fault::Stall) {
+            } else if (!stall) {
                 peer.Execute(domain, qpIndex, packet, fault == Fault::Busy);
                 if (fault == Fault::RejectTail) {
                     REQUIRE(i + 1 < count);
@@ -494,7 +517,7 @@ CpuRoceAppliance::~CpuRoceAppliance()
     REQUIRE(active.exchange(nullptr) == impl_.get());
     impl_->stop = true;
     impl_->listener.join();
-    REQUIRE(!liveQueues && !liveRegions && !impl_->held);
+    REQUIRE(!liveQueues && !liveRegions && !impl_->held && impl_->aborts.empty());
 }
 
 std::uint16_t CpuRoceAppliance::Port() const { return impl_->port; }
@@ -513,6 +536,14 @@ void CpuRoceAppliance::ReleaseReply()
     }
     impl_->Execute(impl_->held->domain, impl_->held->qpIndex, impl_->held->packet, false);
     impl_->held.reset();
+}
+
+void CpuRoceAppliance::ReleaseAbortAck()
+{
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    REQUIRE(!impl_->aborts.empty());
+    impl_->AcknowledgeAbort(impl_->aborts.front());
+    impl_->aborts.pop_front();
 }
 
 }  // namespace kvclient::cpu_roce
