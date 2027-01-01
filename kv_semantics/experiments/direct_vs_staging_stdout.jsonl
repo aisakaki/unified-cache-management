@@ -1,0 +1,82 @@
+{"copied_bytes": 0, "copy_bandwidth_gb_s": 0.0, "cpu_ms": 15.625, "cpu_ns_per_wqe": 59.604644775390625, "cpu_percent": 74.95694473094655, "cqe_count": 8192, "cqe_per_wqe": 0.03125, "elapsed_ms": 20.8453, "groups": 2048, "inflight_groups": 1, "mode": "direct", "p50_group_us": 10.0, "p99_group_us": 13.758999999999991, "pressure": "low", "qps": 4, "repeat": 1, "source_reuse_waits": 2047, "staging_reuse_waits": 0, "throughput_mwqe_s": 12.57568852451152, "wqes": 262144, "wqes_per_group": 128}
+{"copied_bytes": 0, "copy_bandwidth_gb_s": 0.0, "cpu_ms": 15.625, "cpu_ns_per_wqe": 59.604644775390625, "cpu_percent": 74.89442881314498, "cqe_count": 8192, "cqe_per_wqe": 0.03125, "elapsed_ms": 20.8627, "groups": 2048, "inflight_groups": 1, "mode": "direct", "p50_group_us": 10.0, "p99_group_us": 12.505999999999995, "pressure": "low", "qps": 4, "repeat": 2, "source_reuse_waits": 2047, "staging_reuse_waits": 0, "throughput_mwqe_s": 12.56520009394757, "wqes": 262144, "wqes_per_group": 128}
+{"copied_bytes": 0, "copy_bandwidth_gb_s": 0.0, "cpu_ms": 31.25, "cpu_ns_per_wqe": 119.20928955078125, "cpu_percent": 148.9265375175733, "cqe_count": 8192, "cqe_per_wqe": 0.03125, "elapsed_ms": 20.9835, "groups": 2048, "inflight_groups": 1, "mode": "direct", "p50_group_us": 10.0, "p99_group_us": 13.252999999999997, "pressure": "low", "qps": 4, "repeat": 3, "source_reuse_waits": 2047, "staging_reuse_waits": 0, "throughput_mwqe_s": 12.492863440322159, "wqes": 262144, "wqes_per_group": 128}
+{"copied_bytes": 1090519040, "copy_bandwidth_gb_s": 8.195755567079265, "cpu_ms": 125.0, "cpu_ns_per_wqe": 476.837158203125, "cpu_percent": 93.94328831570957, "cqe_count": 2048, "cqe_per_wqe": 0.0078125, "elapsed_ms": 133.059, "groups": 2048, "inflight_groups": 1, "mode": "staging", "p50_group_us": 126.0, "p99_group_us": 184.20699999999994, "pressure": "low", "qps": 4, "repeat": 1, "source_reuse_waits": 0, "staging_reuse_waits": 2044, "throughput_mwqe_s": 1.9701335497786694, "wqes": 262144, "wqes_per_group": 128}
+{"copied_bytes": 1090519040, "copy_bandwidth_gb_s": 8.119841254476817, "cpu_ms": 140.625, "cpu_ns_per_wqe": 536.4418029785156, "cpu_percent": 104.70726640506913, "cqe_count": 2048, "cqe_per_wqe": 0.0078125, "elapsed_ms": 134.303, "groups": 2048, "inflight_groups": 1, "mode": "staging", "p50_group_us": 126.5, "p99_group_us": 211.053, "pressure": "low", "qps": 4, "repeat": 2, "source_reuse_waits": 0, "staging_reuse_waits": 2044, "throughput_mwqe_s": 1.9518849169415426, "wqes": 262144, "wqes_per_group": 128}
+{"copied_bytes": 1090519040, "copy_bandwidth_gb_s": 8.239809713209759, "cpu_ms": 125.0, "cpu_ns_per_wqe": 476.837158203125, "cpu_percent": 94.44825595628481, "cqe_count": 2048, "cqe_per_wqe": 0.0078125, "elapsed_ms": 132.3476, "groups": 2048, "inflight_groups": 1, "mode": "staging", "p50_group_us": 126.0, "p99_group_us": 188.75399999999996, "pressure": "low", "qps": 4, "repeat": 3, "source_reuse_waits": 0, "staging_reuse_waits": 2044, "throughput_mwqe_s": 1.980723488752346, "wqes": 262144, "wqes_per_group": 128}
+{"copied_bytes": 0, "copy_bandwidth_gb_s": 0.0, "cpu_ms": 46.875, "cpu_ns_per_wqe": 89.40696716308594, "cpu_percent": 114.04665511804892, "cqe_count": 8192, "cqe_per_wqe": 0.015625, "elapsed_ms": 41.1016, "groups": 512, "inflight_groups": 8, "mode": "direct", "p50_group_us": 641.0, "p99_group_us": 725.39, "pressure": "high", "qps": 16, "repeat": 1, "source_reuse_waits": 504, "staging_reuse_waits": 0, "throughput_mwqe_s": 12.755902446620082, "wqes": 524288, "wqes_per_group": 1024}
+{"copied_bytes": 0, "copy_bandwidth_gb_s": 0.0, "cpu_ms": 46.875, "cpu_ns_per_wqe": 89.40696716308594, "cpu_percent": 114.25068611345368, "cqe_count": 8192, "cqe_per_wqe": 0.015625, "elapsed_ms": 41.0282, "groups": 512, "inflight_groups": 8, "mode": "direct", "p50_group_us": 638.0, "p99_group_us": 814.914, "pressure": "high", "qps": 16, "repeat": 2, "source_reuse_waits": 504, "staging_reuse_waits": 0, "throughput_mwqe_s": 12.77872292715742, "wqes": 524288, "wqes_per_group": 1024}
+{"copied_bytes": 0, "copy_bandwidth_gb_s": 0.0, "cpu_ms": 31.25, "cpu_ns_per_wqe": 59.604644775390625, "cpu_percent": 75.9254400031099, "cqe_count": 8192, "cqe_per_wqe": 0.015625, "elapsed_ms": 41.1588, "groups": 512, "inflight_groups": 8, "mode": "direct", "p50_group_us": 640.1, "p99_group_us": 731.1890000000001, "pressure": "high", "qps": 16, "repeat": 3, "source_reuse_waits": 504, "staging_reuse_waits": 0, "throughput_mwqe_s": 12.738175068272154, "wqes": 524288, "wqes_per_group": 1024}
+{"copied_bytes": 2181038080, "copy_bandwidth_gb_s": 7.745331415204661, "cpu_ms": 265.625, "cpu_ns_per_wqe": 506.6394805908203, "cpu_percent": 94.32910300968878, "cqe_count": 4096, "cqe_per_wqe": 0.0078125, "elapsed_ms": 281.5939, "groups": 512, "inflight_groups": 8, "mode": "staging", "p50_group_us": 4927.4, "p99_group_us": 5367.0, "pressure": "high", "qps": 16, "repeat": 1, "source_reuse_waits": 0, "staging_reuse_waits": 4080, "throughput_mwqe_s": 1.8618585132703513, "wqes": 524288, "wqes_per_group": 1024}
+{"copied_bytes": 2181038080, "copy_bandwidth_gb_s": 7.763795643095183, "cpu_ms": 281.25, "cpu_ns_per_wqe": 536.4418029785156, "cpu_percent": 100.11597434468086, "cqe_count": 4096, "cqe_per_wqe": 0.0078125, "elapsed_ms": 280.9242, "groups": 512, "inflight_groups": 8, "mode": "staging", "p50_group_us": 4890.15, "p99_group_us": 5501.126999999999, "pressure": "high", "qps": 16, "repeat": 2, "source_reuse_waits": 0, "staging_reuse_waits": 4080, "throughput_mwqe_s": 1.8662970295901884, "wqes": 524288, "wqes_per_group": 1024}
+{"copied_bytes": 2181038080, "copy_bandwidth_gb_s": 7.750726213663998, "cpu_ms": 281.25, "cpu_ns_per_wqe": 536.4418029785156, "cpu_percent": 99.947440972374, "cqe_count": 4096, "cqe_per_wqe": 0.0078125, "elapsed_ms": 281.3979, "groups": 512, "inflight_groups": 8, "mode": "staging", "p50_group_us": 4860.1, "p99_group_us": 5681.444, "pressure": "high", "qps": 16, "repeat": 3, "source_reuse_waits": 0, "staging_reuse_waits": 4080, "throughput_mwqe_s": 1.8631553398230762, "wqes": 524288, "wqes_per_group": 1024}
+[
+  {
+    "pressure": "high",
+    "mode": "direct",
+    "repeats": 3,
+    "throughput_mwqe_s": 12.757600147349885,
+    "p50_group_us": 639.7,
+    "p99_group_us": 757.1643333333334,
+    "cqe_count": 8192,
+    "cqe_per_wqe": 0.015625,
+    "cpu_percent": 101.40759374487084,
+    "cpu_ms": 41.666666666666664,
+    "cpu_ns_per_wqe": 79.47285970052083,
+    "copied_bytes": 0,
+    "copy_bandwidth_gb_s": 0.0,
+    "source_reuse_waits": 504,
+    "staging_reuse_waits": 0
+  },
+  {
+    "pressure": "high",
+    "mode": "staging",
+    "repeats": 3,
+    "throughput_mwqe_s": 1.863770294227872,
+    "p50_group_us": 4892.55,
+    "p99_group_us": 5516.523666666666,
+    "cqe_count": 4096,
+    "cqe_per_wqe": 0.0078125,
+    "cpu_percent": 98.13083944224788,
+    "cpu_ms": 276.0416666666667,
+    "cpu_ns_per_wqe": 526.5076955159506,
+    "copied_bytes": 2181038080,
+    "copy_bandwidth_gb_s": 7.753284423987948,
+    "source_reuse_waits": 0,
+    "staging_reuse_waits": 4080
+  },
+  {
+    "pressure": "low",
+    "mode": "direct",
+    "repeats": 3,
+    "throughput_mwqe_s": 12.54458401959375,
+    "p50_group_us": 10.0,
+    "p99_group_us": 13.172666666666661,
+    "cqe_count": 8192,
+    "cqe_per_wqe": 0.03125,
+    "cpu_percent": 99.59263702055495,
+    "cpu_ms": 20.833333333333332,
+    "cpu_ns_per_wqe": 79.47285970052083,
+    "copied_bytes": 0,
+    "copy_bandwidth_gb_s": 0.0,
+    "source_reuse_waits": 2047,
+    "staging_reuse_waits": 0
+  },
+  {
+    "pressure": "low",
+    "mode": "staging",
+    "repeats": 3,
+    "throughput_mwqe_s": 1.967580651824186,
+    "p50_group_us": 126.16666666666667,
+    "p99_group_us": 194.6713333333333,
+    "cqe_count": 2048,
+    "cqe_per_wqe": 0.0078125,
+    "cpu_percent": 97.69960355902117,
+    "cpu_ms": 130.20833333333334,
+    "cpu_ns_per_wqe": 496.7053731282552,
+    "copied_bytes": 1090519040,
+    "copy_bandwidth_gb_s": 8.185135511588614,
+    "source_reuse_waits": 0,
+    "staging_reuse_waits": 2044
+  }
+]
