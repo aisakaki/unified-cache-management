@@ -372,6 +372,28 @@ void Recovery()
     REQUIRE(c.fake->Stats().connectionsCreated == c.fake->Stats().connectionsDeleted);
 }
 
+void AbortTimeout()
+{
+    Client c;
+    auto config = Config();
+    config.attrs["qp.num"] = "1";
+    config.attrs["max.inflight.wqe"] = "1";
+    config.attrs["qp.max.inflight.io"] = "1";
+    REQUIRE(c.sdk.Init(config).ok());
+    c.fake->EnableAbort();
+    c.fake->StallNextCommand();
+    TaskId id;
+    REQUIRE(c.sdk.QueryAsync("ns", {CacheKey{}}, id).ok());
+    const auto result = Wait(c.sdk, id, StatusCode::PARTIAL_FAILED);
+    REQUIRE(result.entryStatus.size() == 1 &&
+            result.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+    const auto stats = c.fake->Stats();
+    REQUIRE(stats.aborts == 1 && stats.qpErrors == 0 && stats.connectionsCreated == 1);
+    REQUIRE(c.sdk.QueryAsync("ns", {CacheKey{}}, id).ok());
+    Wait(c.sdk, id);
+    REQUIRE(c.sdk.Shutdown().ok());
+}
+
 void ProbesAndSignals()
 {
     Client c;
@@ -490,6 +512,7 @@ int main()
     BusyRetry();
     BusyRetryBeforeSiblingCompletes();
     Recovery();
+    AbortTimeout();
     ProbesAndSignals();
     ErrorQueue();
     Files();

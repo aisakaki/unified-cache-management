@@ -138,6 +138,7 @@ struct FakeProviderImpl {
     std::size_t busyCommands{};
     bool failNext{};
     bool stallNext{};
+    bool abortEnabled{};
     std::chrono::milliseconds latency{};
 
     bool Broken(PathId path) const
@@ -548,6 +549,35 @@ Status FakeProvider::RequestQPError(PathId path)
     return impl_->SetError(path, false);
 }
 
+Status FakeProvider::AbortCommand(PathId path, WRGroupId group, SlotId slot) noexcept
+{
+    auto& f = *impl_;
+    std::lock_guard<std::mutex> lock(f.mutex);
+    if (!f.running) { return {StatusCode::NOT_INITIALIZED, {}}; }
+    if (!f.abortEnabled) {
+        return {StatusCode::UNSUPPORTED, {}};
+    }
+    if (!f.layout || group >= f.layout->wrGroupCount || slot >= f.layout->sgesPerGroup) {
+        return {StatusCode::INVALID_ARGUMENT, {}};
+    }
+    const auto responses = Receiving(*f.layout, group);
+    auto* target = &responses.slots[slot];
+    const auto it = std::find_if(f.stalled.begin(), f.stalled.end(), [&](const Stalled& stalled) {
+        return stalled.path.connId == path.connId && stalled.path.qpId == path.qpId &&
+               stalled.response == target;
+    });
+    if (it == f.stalled.end()) {
+        // The fake cannot interrupt Execute while it owns the memory lock. Keep the caller on
+        // the QP-error fallback instead of pretending that the HBM access has stopped.
+        return {StatusCode::RESOURCE_BUSY, {}};
+    }
+    Complete(*it->response, StatusCode::CQE_IO_TIMEOUT);
+    f.stalled.erase(it);
+    ++f.stats.aborts;
+
+    return Status::OK();
+}
+
 Status FakeProvider::Malloc(std::size_t bytes, MemType type, MemAddr& out)
 {
     if (!bytes) { return {StatusCode::INVALID_ARGUMENT, {}}; }
@@ -699,6 +729,12 @@ void FakeProvider::SetLatency(std::chrono::milliseconds latency)
 {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->latency = std::max(latency, 0ms);
+}
+
+void FakeProvider::EnableAbort(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->abortEnabled = enabled;
 }
 
 Status FakeProvider::InjectQPError(PathId path)

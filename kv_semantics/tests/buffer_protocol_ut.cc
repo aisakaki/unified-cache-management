@@ -80,6 +80,39 @@ void Compare(Command command, std::uint16_t limit)
     }
 }
 
+void AbortRequestWire()
+{
+    kv::KvAbortRequest request;
+    request.cid = 0x1234;
+    request.target_cid = 0xabcd;
+    request.target_sqid = 3;
+    request.response_buffer_addr = 0x123456789abcdef0ULL;
+    request.response_mr_key = 0x89abcdefU;
+
+    kv::KvAbortProtocol protocol;
+    std::uint32_t packed[kv::kSqeDwordCount]{};
+    REQUIRE(protocol.PackedSize(request) == kv::kSqeHeaderBytes);
+    REQUIRE(protocol.PackSqe(request, packed).ok());
+    REQUIRE(packed[0] == ((std::uint32_t{request.cid} << 16) | (kv::kFixedBits << 14) |
+                          (1U << 13) | static_cast<std::uint32_t>(kv::KvOpcode::Abort)));
+    REQUIRE(packed[1] == ((std::uint32_t{request.target_cid} << 16) | request.target_sqid));
+    REQUIRE(packed[2] == 0 && packed[3] == 0x9abcdef0U && packed[4] == 0x12345678U);
+    REQUIRE(packed[5] == request.response_mr_key);
+    for (std::size_t i = 6; i < kv::kSqeDwordCount; ++i) { REQUIRE(packed[i] == 0); }
+    REQUIRE(protocol.VerifyPackedBuffer(packed, kv::kSqeHeaderBytes).ok());
+
+    auto invalid = packed;
+    invalid[1] = request.target_sqid;
+    REQUIRE(!protocol.VerifyPackedBuffer(invalid, kv::kSqeHeaderBytes).ok());
+    invalid = packed;
+    invalid[2] = 1;
+    REQUIRE(!protocol.VerifyPackedBuffer(invalid, kv::kSqeHeaderBytes).ok());
+    request.target_cid = request.cid;
+    REQUIRE(protocol.PackSqe(request, packed).ok());
+    request.target_cid = 0;
+    REQUIRE(!protocol.PackSqe(request, packed).ok());
+}
+
 }  // namespace
 
 int main()
@@ -90,4 +123,5 @@ int main()
     Compare<kv::KvExistRequest, kv::KvExistProtocol>(Command::Exist, 256);
     Compare<kv::KvDeleteRequest, kv::KvDeleteProtocol>(Command::Delete, 254);
     Compare<kv::KvKeepAliveRequest, kv::KvKeepAliveProtocol>(Command::KeepAlive, 1);
+    AbortRequestWire();
 }

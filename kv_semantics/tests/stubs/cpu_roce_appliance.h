@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <memory>
 
@@ -39,10 +40,16 @@ public:
     std::atomic<bool> holdDrain{false};
     std::atomic<bool> holdSendCompletions{false};
     std::atomic<bool> holdPostReturn{false};
+    // Suppress the abort ACK to exercise the client's QP-error fallback.
+    std::atomic<bool> dropAbortAck{false};
     std::atomic<unsigned> handshakes{0};
     std::atomic<unsigned> commands{0};
     std::atomic<unsigned> lastSendBytes{0};
     std::atomic<unsigned> replies{0};
+    std::atomic<unsigned> abortRequests{0};
+    std::atomic<unsigned> abortAcks{0};
+    std::atomic<unsigned> lastAbortQp{UINT_MAX};
+    std::atomic<unsigned> lateRepliesDropped{0};
     std::atomic<unsigned> probes{0};
     std::atomic<unsigned> largestBatch{0};
     std::atomic<unsigned> posts{0};

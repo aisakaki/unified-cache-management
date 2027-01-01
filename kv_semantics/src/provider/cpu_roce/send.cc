@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <numeric>
 #include "affinity.h"
+#include "buffer/kv_codec.h"
+#include "buffer/kv_protocol.h"
 #include "buffer/host_wire.h"
 #include "cpu_roce_provider_impl.h"
 
@@ -11,6 +15,37 @@ namespace kvclient {
 namespace {
 using namespace hostwire;
 using namespace std::chrono_literals;
+
+constexpr std::uint32_t kAbortAckStatus = 0x716;
+constexpr std::size_t kAbortBytes = kv::kSqeHeaderBytes;
+
+std::uint32_t ReplyMarker(const WriteRsp& response) noexcept
+{
+    auto* marker = reinterpret_cast<const std::uint32_t*>(Reply(response) + 12);
+    return le32toh(__atomic_load_n(marker, __ATOMIC_ACQUIRE));
+}
+
+bool IsAbortAck(const WriteRsp& response, std::uint16_t token) noexcept
+{
+    const auto marker = ReplyMarker(response);
+    return static_cast<std::uint16_t>(marker) == token &&
+           ((marker >> 17) & 0x7FFFU) == kAbortAckStatus;
+}
+
+bool PackAbort(std::byte* bytes, std::uint16_t controlCid, std::uint16_t targetCid,
+               std::uint16_t targetSqid,
+               std::uintptr_t replyAddress, std::uint32_t replyRkey) noexcept
+{
+    kv::KvAbortRequest request;
+    request.cid = controlCid;
+    request.target_cid = targetCid;
+    request.target_sqid = targetSqid;
+    request.response_buffer_addr = replyAddress;
+    request.response_mr_key = replyRkey;
+    kv::KvAbortProtocol protocol;
+    std::memset(bytes, 0, kAbortBytes);
+    return protocol.PackSqe(request, reinterpret_cast<std::uint32_t*>(bytes)).ok();
+}
 
 bool Covers(const MemoryRegion& region, std::uint64_t address, std::uint64_t size)
 {
@@ -59,6 +94,89 @@ Status CpuRoceProvider::AsyncSend(const SealedGroup& group, const MemAddr& mirro
         ++sender.count;
     }
     return invalid ? Status{StatusCode::INVALID_ARGUMENT, {}} : Status::OK();
+}
+
+Status CpuRoceProvider::AbortCommand(PathId id, WRGroupId group, SlotId slot) noexcept
+{
+    auto& state = *impl_;
+    std::shared_lock life(state.lifetime);
+    if (!state.running) { return {StatusCode::NOT_INITIALIZED, {}}; }
+    if (group >= state.layout.wrGroupCount || slot >= state.layout.sgesPerGroup) {
+        return {StatusCode::INVALID_ARGUMENT, {}};
+    }
+    auto connection = state.Find(id.connId);
+    if (!connection || id.qpId >= connection->paths.size()) {
+        return {StatusCode::NOT_FOUND, {}};
+    }
+    std::unique_lock lock(connection->lock);
+    auto& targetPath = connection->paths[id.qpId];
+    // M900 reserves path zero as the Admin QP. M800 has no Admin QP, so the
+    // private abort follows the target data QP and is ordered after its IO.
+    auto& path = connection->paths[connection->adminQp ? 0 : id.qpId];
+    const auto index = group * state.layout.sgesPerGroup + slot;
+    auto& command = state.responses[index];
+    auto& response = Receiving(state.layout, group).slots[slot];
+    if (Published(response.meta[kReady])) { return Status::OK(); }
+    if (!command.submitted) { return {StatusCode::NOT_FOUND, {}}; }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (command.abortRequested) {
+        if (targetPath.state != CpuRoceProviderImpl::Path::State::Active ||
+            path.state != CpuRoceProviderImpl::Path::State::Active || command.abortFailed) {
+            return {StatusCode::IO_ERROR, {}};
+        }
+        if (IsAbortAck(response, command.token)) {
+            state.Finish(targetPath, index, response, true);
+            return Status::OK();
+        }
+        if (now >= command.abortDeadline) {
+            command.abortFailed = true;
+            return {StatusCode::TIMEOUT, {}};
+        }
+        return {StatusCode::IN_PROGRESS, {}};
+    }
+    if (command.abortFailed || targetPath.state != CpuRoceProviderImpl::Path::State::Active ||
+        path.state != CpuRoceProviderImpl::Path::State::Active) {
+        return {StatusCode::IO_ERROR, {}};
+    }
+    if (path.posted - path.retired >= cpu_roce::kSqDepth) {
+        return {StatusCode::RESOURCE_BUSY, {}};
+    }
+
+    auto& control = path.nextToken;
+    if (++control == 0) { ++control; }
+    const auto controlCid = control;
+    alignas(std::uint32_t) std::array<std::byte, kAbortBytes> bytes{};
+    const auto replyAddress = reinterpret_cast<std::uintptr_t>(Reply(response));
+    if (!PackAbort(bytes.data(), controlCid, command.token, id.qpId, replyAddress,
+                   command.replyRkey)) {
+        command.abortFailed = true;
+        return {StatusCode::INVALID_ARGUMENT, {}};
+    }
+    const auto sequence = ++path.posted;
+    const auto sq = sequence % cpu_roce::kSqDepth;
+    if (path.sq[sq] || path.abortSq[sq]) {
+        --path.posted;
+        command.abortFailed = true;
+        return {StatusCode::RESOURCE_BUSY, {}};
+    }
+    command.abortRequested = true;
+    command.abortControlCid = controlCid;
+    command.abortDeadline = now + state.options.rdmaTimeout;
+    path.abortSq[sq] = index + 1;
+    path.abortCid[sq] = controlCid;
+    cpu_roce::Packet packet{sequence, kAbortBytes, true, bytes.data()};
+    const auto accepted = path.queue->Post(&packet, 1);
+    if (accepted != 1) {
+        path.abortSq[sq] = 0;
+        path.abortCid[sq] = 0;
+        --path.posted;
+        command.abortRequested = false;
+        command.abortFailed = true;
+        state.ReportFault(path);
+        return {StatusCode::IO_ERROR, {}};
+    }
+    return {StatusCode::IN_PROGRESS, {}};
 }
 
 void CpuRoceProviderImpl::SenderLooper(std::size_t id)
@@ -184,7 +302,13 @@ StatusCode CpuRoceProvider::AcquireCommandResources(PathId id, const SlotKey& sl
     if (++token == 0) { ++token; }
     response.token = keys.token = token;
     const auto port = connection->port;
-    keys.replyRkey = state.ports[port].replies->rkey;
+    keys.replyRkey = response.replyRkey = state.ports[port].replies->rkey;
+    response.abortRequested = false;
+    response.abortFailed = false;
+    response.abortLateReply = false;
+    response.abortLateMarker = 0;
+    response.abortControlCid = 0;
+    response.abortDeadline = {};
     if (!keys.dataRkeys.size) { return StatusCode::OK; }
 
     // Only this Worker owns the unsealed pair. Pin the exact PD registrations before
@@ -279,18 +403,24 @@ void CpuRoceProviderImpl::Submit(const Chain& batch, WRGroupId group, const Slot
 }
 
 void CpuRoceProviderImpl::Finish(Path& path, std::size_t index, WriteRsp& slot,
-                                 bool received) noexcept
+                                 bool received, StatusCode failure) noexcept
 {
     auto& command = responses[index];
     // A successful CQE may have retired this SQ position and allowed its reuse.
     if (path.sq[command.sq] == index + 1) { path.sq[command.sq] = 0; }
     command.pinned.clear();
     command.submitted = false;
+    command.abortRequested = false;
+    command.abortFailed = false;
+    command.abortLateReply = false;
+    command.abortLateMarker = 0;
+    command.abortControlCid = 0;
+    command.abortDeadline = {};
     // Publication makes this slot immediately reusable. Never touch it again.
     if (received) {
         PublishReply(slot);
     } else {
-        Complete(slot, StatusCode::CONNECTION_ERROR);
+        Complete(slot, failure);
     }
 }
 
@@ -307,8 +437,26 @@ bool CpuRoceProvider::TryConfirm(WRGroupId group, SlotId slot, PathId id) noexce
     auto& response = Receiving(state.layout, group).slots[slot];
     if (Published(response.meta[kReady])) { return true; }
     const auto index = group * state.layout.sgesPerGroup + slot;
-    const auto& command = state.responses[index];
+    auto& command = state.responses[index];
     if (!command.submitted) { return true; }
+    if (command.abortRequested) {
+        if (IsAbortAck(response, command.token) && !command.abortFailed &&
+            path.state == CpuRoceProviderImpl::Path::State::Active) {
+            state.Finish(path, index, response, true);
+            return true;
+        }
+        const auto marker = ReplyMarker(response);
+        if (state.layout.replyReady(response, command.token)) {
+            // A normal response that races the abort is deliberately ignored.
+            // The peer must publish the abort ACK before this slot can be reused.
+            command.abortLateReply = true;
+            command.abortLateMarker = marker;
+        }
+        if (path.drained->load(std::memory_order_acquire)) {
+            state.Finish(path, index, response, false);
+        }
+        return true;
+    }
     const bool received = state.layout.replyReady(response, command.token);
     // A successful SEND with no business reply has no error CQE to wait for.
     // Only after the device drain may an unanswered slot be failed here.
@@ -345,11 +493,22 @@ void CpuRoceProviderImpl::FinishDrain(Path& path) noexcept
     for (std::size_t i = 0; path.errors.any() && i < cpu_roce::kSqDepth; ++i) {
         if (!path.errors.test(i)) { continue; }
         path.errors.reset(i);
+        if (path.abortSq[i]) {
+            const auto entry = path.abortSq[i] - 1;
+            if (responses[entry].abortControlCid == path.abortCid[i]) {
+                responses[entry].abortFailed = true;
+            }
+            path.abortSq[i] = 0;
+            path.abortCid[i] = 0;
+            continue;
+        }
         if (!path.sq[i]) { continue; }
         const auto index = path.sq[i] - 1;
         const auto group = static_cast<WRGroupId>(index / layout.sgesPerGroup);
         auto& slot = Receiving(layout, group).slots[index % layout.sgesPerGroup];
-        Finish(path, index, slot, layout.replyReady(slot, responses[index].token));
+        const bool received = !responses[index].abortRequested &&
+                              layout.replyReady(slot, responses[index].token);
+        Finish(path, index, slot, received);
     }
     path.retired = path.posted;
     path.drained->store(true, std::memory_order_release);
@@ -400,8 +559,24 @@ bool CpuRoceProviderImpl::Poll(Path& path) noexcept
         }
         // The poll has consumed the whole batch, even after its first error.
         const auto sq = event.sequence % cpu_roce::kSqDepth;
-        if (event.type == Type::Flush) {
+        const auto abortEntry = path.abortSq[sq];
+        const auto abortCid = path.abortCid[sq];
+        if (event.type == Type::Sent && abortEntry) {
+            path.abortSq[sq] = 0;
+            path.abortCid[sq] = 0;
+        } else if (event.type == Type::Flush) {
+            if (abortEntry &&
+                responses[abortEntry - 1].abortControlCid == abortCid) {
+                responses[abortEntry - 1].abortFailed = true;
+            }
             path.errors.set(sq);
+            ReportFault(path);
+        } else if (abortEntry) {
+            if (responses[abortEntry - 1].abortControlCid == path.abortCid[sq]) {
+                responses[abortEntry - 1].abortFailed = true;
+            }
+            path.abortSq[sq] = 0;
+            path.abortCid[sq] = 0;
             ReportFault(path);
         } else if (event.type == Type::Error && path.sq[sq]) {
             // Only this SEND failed. A separate QP event or a flush CQE

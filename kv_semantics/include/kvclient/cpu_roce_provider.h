@@ -42,6 +42,11 @@ public:
     // Queue the host request to put the specified QP into error for draining.
     Status RequestQPError(PathId) override;
 
+    // Post a private abort SQE on the negotiated Admin QP for M900, or on the
+    // target data QP for M800. The scanner receives IN_PROGRESS until the peer
+    // writes the abort acknowledgement into the original response slot.
+    Status AbortCommand(PathId, WRGroupId, SlotId) noexcept override;
+
     // Allocate host DRAM for either memory type. Both addresses refer to the same bytes.
     Status Malloc(std::size_t, MemType, MemAddr&) override;
 

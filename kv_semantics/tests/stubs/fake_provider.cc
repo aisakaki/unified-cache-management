@@ -27,6 +27,10 @@ Status FakeProvider::CreateConnection(const ConnectionSpec& spec, NegotiatedPath
 Status FakeProvider::DeleteConnection(ConnectionId id) { return impl_->DeleteConnection(id); }
 Status FakeProvider::WaitQPEvent(QpEvent& event) { return impl_->WaitQPEvent(event); }
 Status FakeProvider::RequestQPError(PathId path) { return impl_->RequestQPError(path); }
+Status FakeProvider::AbortCommand(PathId path, WRGroupId group, SlotId slot) noexcept
+{
+    return impl_->AbortCommand(path, group, slot);
+}
 Status FakeProvider::Malloc(std::size_t bytes, MemType type, MemAddr& address)
 {
     return impl_->Malloc(bytes, type, address);
@@ -52,6 +56,7 @@ void FakeProvider::StallNextCommand() {}
 void FakeProvider::FailNextCommand() {}
 void FakeProvider::BusyNextCommands(std::size_t) {}
 void FakeProvider::SetLatency(std::chrono::milliseconds) {}
+void FakeProvider::EnableAbort(bool) {}
 Status FakeProvider::InjectQPError(PathId) { return {StatusCode::UNSUPPORTED, {}}; }
 FakeStats FakeProvider::Stats() const { return {}; }
 

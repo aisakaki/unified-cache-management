@@ -40,7 +40,10 @@ enum class KvOpcode : std::uint8_t {
     BatchRetrieve = 0x46,
     Delete = 0x8,
     Exist = 0xC,
-    KeepAlive = 0xF4
+    KeepAlive = 0xF4,
+    // Per-command CPU-RoCE cancellation. The peer stops the target before
+    // publishing a CQE with CQE_IO_TIMEOUT and the target CID into its response.
+    Abort = 0xF5
 };
 
 enum class DptrType : std::uint8_t { Standard = 0x40, Batch = 0x1 };
@@ -170,6 +173,18 @@ public:
     bool rflag{false};
 };
 
+class KvAbortRequest : public SqeRequest {
+public:
+    // Control SEND CID. target_sqid identifies the queue that owns target_cid,
+    // like NVMe Abort CDW10. CIDs may be equal because they belong to different
+    // submission queues.
+    std::uint16_t cid{0};
+    std::uint16_t target_cid{0};
+    std::uint16_t target_sqid{0};
+    std::uint64_t response_buffer_addr{0};
+    std::uint32_t response_mr_key{0};
+};
+
 class KvResponse {
 public:
     virtual ~KvResponse() = default;
@@ -280,6 +295,18 @@ public:
 
 private:
     Status ValidateRequest(const KvKeepAliveRequest& r) const;
+};
+
+class KvAbortProtocol : public KvProtocol {
+public:
+    Status PackSqe(const SqeRequest& req, std::uint32_t* target) override;
+    std::size_t PackedSize(const SqeRequest&) const override { return kSqeHeaderBytes; }
+    Status UnpackCqe(const std::uint32_t* data, std::uint16_t batch_number,
+                     KvResponse& out) const override;
+    Status VerifyPackedBuffer(const std::uint32_t* data, std::size_t length) const override;
+
+private:
+    Status ValidateRequest(const KvAbortRequest& r) const;
 };
 
 class ProtocolManager {

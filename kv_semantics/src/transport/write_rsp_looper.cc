@@ -123,7 +123,9 @@ Status WriteRspLooperImpl::Settle(ResponseView& view, SlotId slot)
         }
         // The deadline may have passed after the first probe. Check again before draining.
         status = view.ReadResponse(slot, path, ioNum, results);
-        if (status.code == StatusCode::IN_PROGRESS) { return RequestTimeout(path); }
+        if (status.code == StatusCode::IN_PROGRESS) {
+            return RequestTimeout(view, slot, path);
+        }
     }
     if (!status.ok()) { return status; }
     // ReleaseQPInflight can allow recovery to retire the original connection.
@@ -154,6 +156,17 @@ Status WriteRspLooperImpl::Settle(ResponseView& view, SlotId slot)
     }
     if (!status.ok()) { return status; }
     return wqe.ok() ? debit : wqe;
+}
+
+Status WriteRspLooperImpl::RequestTimeout(ResponseView& view, SlotId slot, PathId path)
+{
+    // Abort is per command. Do not release any credit until the provider has published a
+    // terminal response, which is the provider's ACK-before-reuse contract.
+    const auto aborted = provider.AbortCommand(path, view.Id(), slot);
+    if (aborted.ok() || aborted.code == StatusCode::IN_PROGRESS) { return aborted; }
+    // An unsupported or failed abort must retain the old safety behavior. A late DMA can
+    // still touch the original buffer, so the slot remains pending while the QP drains.
+    return RequestTimeout(path);
 }
 
 Status WriteRspLooperImpl::RequestTimeout(PathId path)

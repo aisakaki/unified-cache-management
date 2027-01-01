@@ -10,7 +10,9 @@ using namespace roce;
 
 Status CpuRoceProviderImpl::Connect(const ConnectionSpec& spec, Connection& connection)
 {
-    return roce::Connect(spec, options, ports, spec.source.endpoint.ip, connection);
+    auto status = roce::Connect(spec, options, ports, spec.source.endpoint.ip, connection);
+    if (status.ok()) { connection.adminQp = spec.target == Target::M900 && options.adminQp; }
+    return status;
 }
 
 std::shared_ptr<CpuRoceProviderImpl::Connection> CpuRoceProviderImpl::Find(ConnectionId id)

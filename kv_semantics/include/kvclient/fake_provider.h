@@ -17,6 +17,7 @@ struct FakeStats {
     std::size_t signaled{};
     std::size_t keepAlives{};
     std::size_t qpErrors{};
+    std::size_t aborts{};
 };
 
 struct FakeProviderImpl;
@@ -32,6 +33,7 @@ public:
     // Block for an event. A bounded wait lets the watcher observe its own stop request.
     Status WaitQPEvent(QpEvent&) override;
     Status RequestQPError(PathId) override;
+    Status AbortCommand(PathId, WRGroupId, SlotId) noexcept override;
     Status Malloc(std::size_t, MemType, MemAddr&) override;
     Status Free(MemType, MemAddr&) override;
     Status RegisterRegions(Range<const MemoryRegion>, std::vector<RegisteredMemory>&) override;
@@ -45,6 +47,9 @@ public:
     // Reject the entire command before executing any IO. KeepAlive is exempt.
     void BusyNextCommands(std::size_t count);
     void SetLatency(std::chrono::milliseconds);
+    // Enable the fake peer's abort acknowledgement. It is disabled by default so existing
+    // recovery tests continue to exercise the QP-error fallback.
+    void EnableAbort(bool enabled = true);
     Status InjectQPError(PathId);
     FakeStats Stats() const;
 

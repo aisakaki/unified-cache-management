@@ -20,11 +20,6 @@ static_assert(kRetriesLeft < kWriteOffset &&
               kWriteOffset + sizeof(WriteRsp::payload) <= sizeof(WriteRsp));
 static_assert(sizeof(WriteRsp) % 4 == 0 && sizeof(WRGroup) % 4 == 0);
 
-const std::byte* Reply(const WriteRsp& slot) noexcept
-{
-    return reinterpret_cast<const std::byte*>(&slot) + kWriteOffset;
-}
-
 // Local per-entry errors in FakeProvider can include SDK codes with no disk equivalent.
 constexpr StatusCode kEntryCodes[] = {StatusCode::OK,
                                       StatusCode::ENTRY_KEY_NOT_FOUND,
@@ -131,6 +126,10 @@ StatusCode DataStatus(unsigned raw) noexcept
 std::byte* Reply(WriteRsp& slot) noexcept
 {
     return reinterpret_cast<std::byte*>(&slot) + kWriteOffset;
+}
+const std::byte* Reply(const WriteRsp& slot) noexcept
+{
+    return reinterpret_cast<const std::byte*>(&slot) + kWriteOffset;
 }
 bool Received(const WriteRsp& slot, std::uint16_t cid) noexcept
 {

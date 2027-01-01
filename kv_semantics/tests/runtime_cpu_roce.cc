@@ -274,7 +274,10 @@ void DelayedPostReturn()
 {
     CpuRoceAppliance peer;
     auto sdk = kv::CreateKvClient();
-    REQUIRE(sdk->Init(CpuRoceConfig(peer)).ok());
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M900";
+    config.attrs["admin.qp"] = "1";
+    REQUIRE(sdk->Init(config).ok());
     // The WRITE is visible, but the posting thread holds the connection lock past the deadline.
     peer.holdPostReturn = true;
     TaskId id;
@@ -296,8 +299,107 @@ void DelayedPostReturn()
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     peer.holdPostReturn = false;
     auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
-    REQUIRE(failure.entryStatus[0].code == StatusCode::CONNECTION_ERROR);
-    REQUIRE(peer.commands == 3 && peer.replies == 2 && peer.drainSignals == 1);
+    REQUIRE(failure.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+    REQUIRE(peer.commands == 4 && peer.replies == 2);
+    REQUIRE(peer.abortRequests == 1 && peer.abortAcks == 1);
+    REQUIRE(peer.lastAbortQp == 0);
+    REQUIRE(!peer.failedQueues && !peer.drainSignals && peer.handshakes == 1);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
+void AbortAckDropsLateReply()
+{
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M900";
+    config.attrs["admin.qp"] = "1";
+    REQUIRE(sdk->Init(config).ok());
+    TaskId id;
+
+    // Hold the original remote WRITE. The timeout path sends a separate abort
+    // SQE, whose ACK completes the original response slot with CQE_IO_TIMEOUT.
+    peer.next = Fault::HoldReply;
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(1)}, id).ok());
+    Until([&] { return peer.commands == 1 && peer.replies == 0; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
+    REQUIRE(failure.entryStatus.size() == 1 &&
+            failure.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+    REQUIRE(peer.commands == 2 && peer.abortRequests == 1 && peer.abortAcks == 1);
+    REQUIRE(peer.lastAbortQp == 0);
+    REQUIRE(!peer.failedQueues && !peer.drainSignals && peer.handshakes == 1);
+
+    // A response that was already in flight must be discarded after the ACK.
+    peer.ReleaseReply();
+    REQUIRE(peer.lateRepliesDropped == 1 && peer.replies == 0);
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(2)}, id).ok());
+    REQUIRE(Wait(*sdk, id).queryResult->matchedKeyCount == 0);
+    REQUIRE(peer.handshakes == 1 && !peer.failedQueues);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
+void AbortNoAckFallsBackToReconnect()
+{
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M900";
+    config.attrs["admin.qp"] = "1";
+    REQUIRE(sdk->Init(config).ok());
+    TaskId id;
+
+    // Without an abort ACK the client must retain the old QP-error recovery
+    // path. The appliance drops exactly this abort ACK, then accepts a new QP.
+    peer.dropAbortAck = true;
+    peer.next = Fault::Stall;
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(1)}, id).ok());
+    Until([&] { return peer.commands == 1; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
+    REQUIRE(failure.entryStatus.size() == 1 &&
+            failure.entryStatus[0].code == StatusCode::CONNECTION_ERROR);
+    REQUIRE(peer.commands == 2 && peer.abortRequests == 1 && peer.abortAcks == 0);
+    REQUIRE(peer.lastAbortQp == 0);
+    REQUIRE(peer.drainSignals == 1);
+
+    // Recovery creates a fresh queue instead of reusing the fenced one.
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(2)}, id).ok());
+    REQUIRE(Wait(*sdk, id).queryResult->matchedKeyCount == 0);
+    Until([&] { return peer.handshakes == 2; });
+    // The reconnect is established while the fenced queue is still being
+    // drained. Shutdown below owns the final queue cleanup.
+    REQUIRE(peer.liveQueues >= 1);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
+void AbortM800UsesDataQp()
+{
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["node.type"] = "M800";
+    config.attrs.erase("admin.qp");
+    config.attrs["qp.num"] = "2";
+    REQUIRE(sdk->Init(config).ok());
+    TaskId id;
+
+    // Advance the round-robin selector so the stalled command is deliberately
+    // placed on data QP 1. M800 has no Admin QP, so abort must use that QP.
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(0)}, id).ok());
+    REQUIRE(Wait(*sdk, id).queryResult->matchedKeyCount == 0);
+    peer.next = Fault::HoldReply;
+    REQUIRE(sdk->QueryAsync("demo", {MakeKey(1)}, id).ok());
+    Until([&] { return peer.commands == 2 && peer.replies == 1; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
+    REQUIRE(failure.entryStatus.size() == 1 &&
+            failure.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+    REQUIRE(peer.commands == 3 && peer.abortRequests == 1 && peer.abortAcks == 1);
+    REQUIRE(peer.lastAbortQp == 1);
+    REQUIRE(!peer.failedQueues && !peer.drainSignals && peer.handshakes == 1);
+    peer.ReleaseReply();
+    REQUIRE(peer.lateRepliesDropped == 1);
     REQUIRE(sdk->Shutdown().ok());
 }
 
@@ -385,16 +487,23 @@ void Recovery()
         const auto sent = peer.commands.load();
         const auto replies = peer.replies.load();
         const auto connections = peer.handshakes.load();
+        const auto drains = peer.drainSignals.load();
         const auto start = std::chrono::steady_clock::now();
         peer.next = fault;
         REQUIRE(sdk->DeleteAsync("demo", {key}, id).ok());
         auto failure = Wait(*sdk, id, StatusCode::PARTIAL_FAILED);
-        REQUIRE(failure.entryStatus[0].code == StatusCode::CONNECTION_ERROR);
         if (fault == Fault::Stall) {
             REQUIRE(std::chrono::steady_clock::now() - start >= std::chrono::seconds(1));
+            REQUIRE(failure.entryStatus[0].code == StatusCode::CQE_IO_TIMEOUT);
+            REQUIRE(peer.commands == sent + 2 && peer.replies == replies);
+            REQUIRE(peer.handshakes == connections && !peer.failedQueues &&
+                    peer.drainSignals == drains);
+        } else {
+            REQUIRE(failure.entryStatus[0].code == StatusCode::CONNECTION_ERROR);
+            REQUIRE(peer.commands == sent + 1 && peer.replies == replies);
         }
-        REQUIRE(peer.commands == sent + 1 && peer.replies == replies);
-        if (fault == Fault::RejectPost || fault == Fault::FailedCompletion) {
+        if (fault == Fault::RejectPost || fault == Fault::FailedCompletion ||
+            fault == Fault::Stall) {
             REQUIRE(peer.handshakes == connections && !peer.failedQueues);
         } else {
             Until([&] { return peer.handshakes == connections + 1; });
@@ -499,6 +608,9 @@ int main()
     GroupDoorbells();
     RejectedSignal();
     Recovery();
+    AbortAckDropsLateReply();
+    AbortNoAckFallsBackToReconnect();
+    AbortM800UsesDataQp();
     ConcurrentRings();
     NegotiateAndProbe();
 }

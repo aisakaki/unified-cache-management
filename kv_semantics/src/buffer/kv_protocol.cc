@@ -1144,6 +1144,87 @@ Status KvKeepAliveProtocol::VerifyPackedBuffer(const std::uint32_t* data, std::s
     return Status::OK();
 }
 
+Status KvAbortProtocol::PackSqe(const SqeRequest& req, std::uint32_t* target)
+{
+    auto& r = static_cast<const KvAbortRequest&>(req);
+    auto status = ValidateRequest(r);
+    if (!status.ok()) { return status; }
+
+    // dword 0 carries the control CID, dword 1 the target command CID.  The
+    // normal response descriptor lets the peer ACK in the original slot.
+    target[0] = (static_cast<std::uint32_t>(r.cid) << 16) |
+                (kFixedBits << 14) | (1U << 13) |
+                static_cast<std::uint32_t>(KvOpcode::Abort);
+    // Keep the NVMe Abort addressing shape. The high half identifies the
+    // target command and the low half identifies its submission queue.
+    target[1] = (static_cast<std::uint32_t>(r.target_cid) << 16) | r.target_sqid;
+    target[3] = r.response_buffer_addr & 0xFFFFFFFFULL;
+    target[4] = (r.response_buffer_addr >> 32) & 0xFFFFFFFFULL;
+    target[5] = r.response_mr_key;
+    return Status::OK();
+}
+
+Status KvAbortProtocol::UnpackCqe(const std::uint32_t* data, std::uint16_t,
+                                  KvResponse& out) const
+{
+    UnpackCqeBase(data, out);
+    out.result_buffer.clear();
+    out.existing_key_number = 0;
+    return Status::OK();
+}
+
+Status KvAbortProtocol::ValidateRequest(const KvAbortRequest& r) const
+{
+    if (!r.cid) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "cid is zero in Abort request");
+    }
+    if (!r.target_cid) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "target_cid is zero in Abort request");
+    }
+    if (!r.response_buffer_addr) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "response_buffer_addr is zero in Abort request");
+    }
+    if (!r.response_mr_key) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "response_mr_key is zero in Abort request");
+    }
+    return Status::OK();
+}
+
+Status KvAbortProtocol::VerifyPackedBuffer(const std::uint32_t* data, std::size_t length) const
+{
+    constexpr std::size_t kExpectedLength = kSqeDwordCount * sizeof(std::uint32_t);
+    if (length != kExpectedLength) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "Abort: length(" + std::to_string(length) + ") != expected(" +
+                                 std::to_string(kExpectedLength) + ")");
+    }
+    if (((data[0] >> 14) & 0x3) != kFixedBits) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "Abort: fixed bits mismatch");
+    }
+    if ((data[0] & 0x1F00U) != 0 || !(data[0] & (1U << 13))) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "Abort: reserved bits or rflag invalid in data[0]");
+    }
+    if ((data[0] & 0xFFU) != static_cast<std::uint32_t>(KvOpcode::Abort)) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "Abort: opcode mismatch");
+    }
+    if ((data[0] >> 16) == 0 || (data[1] >> 16) == 0) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "Abort: control or target CID invalid");
+    }
+    auto status = VerifyRflagConsistency(data, "Abort");
+    if (!status.ok()) { return status; }
+    if (data[2] || data[6] || data[7] || data[8] || data[9] || data[10] || data[11] ||
+        data[12] || data[13] || data[14] || data[15]) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "Abort: reserved bits non-zero in dword 2 or dword 6-15");
+    }
+    return Status::OK();
+}
+
 ProtocolManager::ProtocolManager()
 {
     protocols_[KvOpcode::Store] = std::make_unique<KvStoreProtocol>();
@@ -1153,6 +1234,7 @@ ProtocolManager::ProtocolManager()
     protocols_[KvOpcode::Delete] = std::make_unique<KvDeleteProtocol>();
     protocols_[KvOpcode::Exist] = std::make_unique<KvExistProtocol>();
     protocols_[KvOpcode::KeepAlive] = std::make_unique<KvKeepAliveProtocol>();
+    protocols_[KvOpcode::Abort] = std::make_unique<KvAbortProtocol>();
 }
 
 std::size_t ProtocolManager::GetPackedSize(KvOpcode opcode, const SqeRequest& req) const

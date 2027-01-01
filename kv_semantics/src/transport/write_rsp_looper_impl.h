@@ -35,8 +35,11 @@ struct WriteRspLooperImpl {
     // against SendTime but no settlement. For a received response, publish business
     // results, return credits and call MarkProcessed on this view.
     Status Settle(ResponseView&, SlotId);
-    // For an unanswered command over one second after group send, mark the QP Draining and
-    // request a provider QP error. Settlement still requires a response.
+    // Try a per-command abort after one second. Providers without a peer abort protocol fall
+    // back to marking the QP Draining and requesting a provider QP error. Settlement still
+    // requires a terminal response in the original slot.
+    Status RequestTimeout(ResponseView&, SlotId, PathId);
+    // Keep the QP-error operation available for tests and for the abort fallback.
     Status RequestTimeout(PathId);
 };
 

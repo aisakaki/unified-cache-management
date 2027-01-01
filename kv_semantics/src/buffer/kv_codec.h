@@ -21,6 +21,7 @@ bool Received(const WriteRsp&, std::uint16_t cid) noexcept;
 
 // The simulated peer reads the packed request and writes the paired response.
 std::byte* Reply(WriteRsp&) noexcept;
+const std::byte* Reply(const WriteRsp&) noexcept;
 std::uint16_t Cid(const SGEBuffer&) noexcept;
 std::size_t SqeSize(const SGEBuffer&) noexcept;
 void SetEntry(WriteRsp&, std::size_t index, StatusCode) noexcept;

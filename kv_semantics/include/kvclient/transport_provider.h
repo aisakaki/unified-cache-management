@@ -102,6 +102,15 @@ public:
     // does not settle commands or release their credits.
     virtual Status RequestQPError(PathId) = 0;
 
+    // Ask the peer to stop one command identified by its response slot. OK means the
+    // provider already published a terminal response. IN_PROGRESS means the abort was
+    // accepted and its ACK is still pending. Unsupported or failed aborts use the
+    // existing QP error recovery path.
+    virtual Status AbortCommand(PathId, WRGroupId, SlotId) noexcept
+    {
+        return {StatusCode::UNSUPPORTED, {}};
+    }
+
     // BufferManager calls this before Init to allocate Mirror or Share storage.
     // The selected backend must already support allocation on the calling thread.
     virtual Status Malloc(std::size_t bytes, MemType, MemAddr&) = 0;

@@ -140,6 +140,8 @@ static_assert(std::is_same_v<decltype(&TransportProvider::WaitQPEvent),
                              Status (TransportProvider::*)(QpEvent&)>);
 static_assert(std::is_same_v<decltype(&TransportProvider::RequestQPError),
                              Status (TransportProvider::*)(PathId)>);
+static_assert(std::is_same_v<decltype(&TransportProvider::AbortCommand),
+                             Status (TransportProvider::*)(PathId, WRGroupId, SlotId) noexcept>);
 static_assert(std::is_same_v<decltype(&TransportProvider::AsyncSend),
                              Status (TransportProvider::*)(const SealedGroup&, const MemAddr&,
                                                            const MemAddr&) noexcept>);

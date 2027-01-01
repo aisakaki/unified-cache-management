@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -35,7 +36,14 @@ struct CpuRoceProviderImpl {
     // A slot can outlive its SQ entry and is never polled by the CQ thread.
     struct Response {
         std::uint16_t token{};  // Set by the Worker before Seal, independent of the send image.
+        std::uint32_t replyRkey{};
         bool submitted{};       // Protected by Connection::lock after Seal.
+        bool abortRequested{};  // An abort SEND is outstanding for this command.
+        bool abortFailed{};     // The abort SEND failed and QP recovery is required.
+        bool abortLateReply{};  // A normal reply arrived before the abort ACK.
+        std::uint32_t abortLateMarker{};
+        std::uint16_t abortControlCid{};
+        std::chrono::steady_clock::time_point abortDeadline{};
         std::uint8_t sq{};
         static_assert(cpu_roce::kSqDepth <= 256);
         std::vector<std::shared_ptr<Registration>> pinned;
@@ -52,6 +60,10 @@ struct CpuRoceProviderImpl {
         // Local wr_id -> physical response index + 1. Zero denotes an already
         // answered or unused SQ entry. A reply can precede its local completion.
         std::array<std::size_t, cpu_roce::kSqDepth> sq{};
+        // Abort SENDs consume SQ space but have no original response SQ entry.
+        // Values use the same response-index-plus-one encoding as sq[].
+        std::array<std::size_t, cpu_roce::kSqDepth> abortSq{};
+        std::array<std::uint16_t, cpu_roce::kSqDepth> abortCid{};
         std::bitset<cpu_roce::kSqDepth> errors;
         std::shared_ptr<std::atomic<bool>> drained{std::make_shared<std::atomic<bool>>(false)};
     };
@@ -61,6 +73,7 @@ struct CpuRoceProviderImpl {
         NodeId node{};
         ConnectionId id{};
         std::size_t port{};
+        bool adminQp{};
         std::vector<Path> paths;
         NegotiatedPath limits;
         std::size_t maxTransfer{};
@@ -123,7 +136,8 @@ struct CpuRoceProviderImpl {
     void CQELooper(WorkerId);
     void Send(const SealedGroup&, Sender&, bool invalid) noexcept;
     void Submit(const Chain&, WRGroupId, const SlotId*, cpu_roce::Packet*) noexcept;
-    void Finish(Path&, std::size_t, WriteRsp&, bool received) noexcept;
+    void Finish(Path&, std::size_t, WriteRsp&, bool received,
+                StatusCode failure = StatusCode::CONNECTION_ERROR) noexcept;
     void ReportFault(Path&) noexcept;
     void FinishDrain(Path&) noexcept;
     bool Close(Path&) noexcept;

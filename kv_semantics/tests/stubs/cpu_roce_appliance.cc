@@ -4,6 +4,7 @@
 #include "cpu_roce_appliance.h"
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <deque>
 #include <endian.h>
@@ -26,7 +27,8 @@ using Key = std::pair<std::uint32_t, BinaryKey>;
 // OpenDevice has no peer argument. Bind it to this executable's one live fixture.
 std::atomic<Peer*> active{nullptr};
 constexpr unsigned kDeadlineMs = 5000;
-constexpr unsigned kStore = 0x45, kLoad = 0x46, kDelete = 0x08, kExist = 0x0c, kProbe = 0xf4;
+constexpr unsigned kStore = 0x45, kLoad = 0x46, kDelete = 0x08, kExist = 0x0c,
+                   kProbe = 0xf4, kAbort = 0xf5, kTimeout = 0x716;
 
 roce::Message ReadFrame(const TcpChannel& socket, std::uint8_t command)
 {
@@ -129,8 +131,9 @@ struct CpuRoceAppliance::Impl {
     std::uint32_t nextKey{0xaabbee40};
     std::atomic<unsigned> nextQueue{1}, nextDomain{1};
     struct Pending {
-        unsigned domain, qpn;
+        unsigned domain, qpn, qpIndex;
         Packet packet;
+        bool canceled{};
     };
     std::optional<Pending> held;
     std::array<std::byte, kMaxRequest> heldBytes{};
@@ -189,12 +192,40 @@ struct CpuRoceAppliance::Impl {
         return 0;
     }
 
-    void Execute(unsigned domain, const Packet& packet, bool busy)
+    void Execute(unsigned domain, unsigned qpIndex, const Packet& packet, bool busy)
     {
         const auto* bytes = packet.bytes;
         REQUIRE(packet.size >= 64 && packet.size <= kMaxRequest);
         const auto op = Word(bytes) & 0xff;
         const auto cid = Word(bytes) >> 16;
+        if (op == kAbort) {
+            // Abort carries a control CID in dword 0 and the command CID to
+            // cancel in dword 1.  The ACK is a normal CQE written to the
+            // original response slot and publishes the target CID last.
+            REQUIRE(packet.size == 64);
+            REQUIRE(cid && (Word(bytes) & 0x1f00U) == 0 &&
+                    (Word(bytes) & (1U << 13)) && ((Word(bytes) >> 14) & 0x3) == 1);
+            const auto target = Word(bytes + 4) >> 16;
+            REQUIRE(target);
+            owner.lastAbortQp = qpIndex;
+            const auto address = Address(bytes + 12);
+            REQUIRE(address && address % 4 == 0);
+            auto* reply = Resolve(domain, Word(bytes + 20), address, 16);
+            auto* marker = reinterpret_cast<std::uint32_t*>(reply + 12);
+            ++owner.abortRequests;
+            // Suppress the ACK to exercise the client fallback path.
+            if (owner.dropAbortAck.exchange(false)) { return; }
+            // A normal reply won the race. Keep its terminal result intact.
+            if (__atomic_load_n(marker, __ATOMIC_ACQUIRE) != 0) { return; }
+            if (held && (Word(held->packet.bytes) >> 16) == target) {
+                held->canceled = true;
+            }
+            const std::uint32_t header[3] = {0, 0, 0};
+            std::memcpy(reply, header, sizeof(header));
+            __atomic_store_n(marker, htole32((kTimeout << 17) | target), __ATOMIC_RELEASE);
+            ++owner.abortAcks;
+            return;
+        }
         const bool data = op == kStore || op == kLoad;
         REQUIRE(data || op == kDelete || op == kExist || op == kProbe);
         REQUIRE(cid && (Word(bytes) & 0xff00) == (op == kProbe ? 0x2000U : 0x6000U));
@@ -286,6 +317,7 @@ struct LoopQueue final : Queue {
         REQUIRE(index < local.totalQpNum && index < remote.totalQpNum);
         REQUIRE(local.qpn[index] == number && remote.qpn[index] == number + 0x1000);
         REQUIRE(remote.gid[15] == 2 && remote.startPsn == 0x38271);
+        qpIndex = static_cast<unsigned>(index);
         connected = true;
         return Status::OK();
     }
@@ -321,11 +353,11 @@ struct LoopQueue final : Queue {
             }
             if (fault == Fault::HoldReply) {
                 REQUIRE(!peer.held);
-                peer.held = Peer::Pending{domain, number, packet};
+                peer.held = Peer::Pending{domain, number, qpIndex, packet};
                 std::memcpy(peer.heldBytes.data(), packet.bytes, packet.size);
                 peer.held->packet.bytes = peer.heldBytes.data();
             } else if (fault != Fault::Stall) {
-                peer.Execute(domain, packet, fault == Fault::Busy);
+                peer.Execute(domain, qpIndex, packet, fault == Fault::Busy);
                 if (fault == Fault::RejectTail) {
                     REQUIRE(i + 1 < count);
                     return static_cast<int>(i + 1);
@@ -399,6 +431,7 @@ struct LoopQueue final : Queue {
     const unsigned domain;
     const unsigned number;
     unsigned lastCid{};
+    unsigned qpIndex{UINT_MAX};
     std::uint32_t event{kNoDeviceEvent};
     bool connected{}, draining{}, drained{}, closed{};
     std::deque<Completion> completions;
@@ -470,7 +503,15 @@ void CpuRoceAppliance::ReleaseReply()
 {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     REQUIRE(impl_->held);
-    impl_->Execute(impl_->held->domain, impl_->held->packet, false);
+    if (impl_->held->canceled) {
+        // An abort ACK guarantees that no late remote WRITE is allowed to
+        // touch the response slot.  Drop the held command without publishing
+        // a second CQE so tests can assert the ordering contract.
+        ++lateRepliesDropped;
+        impl_->held.reset();
+        return;
+    }
+    impl_->Execute(impl_->held->domain, impl_->held->qpIndex, impl_->held->packet, false);
     impl_->held.reset();
 }
 
