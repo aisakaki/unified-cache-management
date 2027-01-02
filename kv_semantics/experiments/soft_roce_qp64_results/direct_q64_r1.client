@@ -1,0 +1,1 @@
+client mode=direct qps=64 groups=64 wqes=262144 elapsed_ms=1575.62 throughput_mwqe_s=0.166376 p50_group_us=24144.8 p99_group_us=33433.2 cqe_count=4096 cpu_percent=99.8918 cpu_ns_per_wqe=6003.99 copied_bytes=0
