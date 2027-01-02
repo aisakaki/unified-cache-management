@@ -116,7 +116,8 @@ private:
     {
         const auto db = __atomic_load_n(&sqDb_, __ATOMIC_ACQUIRE);
         const auto count = static_cast<uint16_t>((db >> 32) - consumed_);
-        if (!count || count == heldCount_) { return false; }
+        const bool held = fixture_.observeHeld && !fixture_.releaseHeld;
+        if (!count || (held && count == heldCount_)) { return false; }
         REQUIRE(count <= kDepth && static_cast<uint32_t>(db) == Number());
         REQUIRE((db >> 48) == resource_.sl);
         std::array<cpu::Packet, kDepth> packets;
@@ -133,7 +134,7 @@ private:
                           reinterpret_cast<const std::byte*>(source)};
             if (index && index % kDepth == 0) { ++fixture_.sqWraps; }
         }
-        if (fixture_.observeHeld) {
+        if (held) {
             heldCount_ = count;
             fixture_.observeHeld(packets.data(), count);
             return false;
@@ -270,7 +271,7 @@ kv::KvClientConfig AivAppliance::Config() const
         {"io.send.timeout.ms",      "6000"                  },
         {"busy.duration.s",         "0"                     },
         // The window checks below validate the periodic staging policy.
-        {"io.send.mode",            "staging_buffer"         },
+        {"io.send.mode",            "staging_buffer"        },
         {"reconnection.interval.s", "1"                     }
     };
     auto& node = config.transportConfigs.emplace_back();

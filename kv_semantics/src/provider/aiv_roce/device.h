@@ -27,6 +27,8 @@ struct alignas(64) AivRing {
     std::uint32_t sgesPerGroup;
     std::uint32_t consecutiveEmptyPolls;
     std::uint32_t nextSlot;
+    std::uint32_t groupFence;
+    std::uint64_t waiting;  // QPs whose final SEND still references this ring entry.
 };
 namespace aiv_roce {
 constexpr std::uint32_t kWindow = 128;
@@ -45,7 +47,9 @@ constexpr std::uint32_t kRingIdlePolls = 10000;
 struct alignas(64) QueueState {
     InDieQueue queue;
     std::uint64_t notice;
-    std::uint64_t nextDirty;
+    std::uint64_t nextDirty;  // Reused for the fence list after the final doorbell.
+    std::uint64_t staging;    // Zero when the NIC reads the original HBM ring.
+    std::uint32_t groupTail;
     std::uint32_t lkey;
     std::uint32_t posted;
     std::uint32_t doorbelled;

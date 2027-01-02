@@ -11,26 +11,31 @@ using namespace hostwire;
 
 namespace {
 
-void MarkGroupFence(const GroupView<SGEGroup>& image, SlotId count) noexcept
+void MarkGroupFence(AivRoceProviderImpl& state, const GroupView<SGEGroup>& image,
+                    SlotId count) noexcept
 {
-    for (SlotId i = 0; i < count; ++i) { image.slots[i].meta[kSignal] = std::byte{}; }
-    // Walk backwards so the first occurrence seen for a path is its final
-    // actual command in this group. Rejected and empty slots never carry a
-    // fence because the device will not post them to a QP.
-    for (SlotId i = count; i-- > 0;) {
-        const auto& slot = image.slots[i];
-        if (slot.meta[kEncoded] == kRejected || !SendBytes(slot)) { continue; }
-        const auto path = Path(slot.meta);
-        bool later = false;
-        for (SlotId j = static_cast<SlotId>(i + 1); j < count; ++j) {
-            const auto& next = image.slots[j];
-            if (next.meta[kEncoded] != kRejected && SendBytes(next) &&
-                Path(next.meta).connId == path.connId && Path(next.meta).qpId == path.qpId) {
-                later = true;
-                break;
-            }
+    // Interleaved QPs share a group. Keep one last valid slot per actual path
+    // without allocating, scanning the group backwards for each slot, or
+    // inheriting a periodic signal on an earlier WQE.
+    std::array<AivRoceProviderImpl::Path*, kSlotsPerGroup> touched;
+    std::size_t n = 0;
+    for (SlotId i = 0; i < count; ++i) {
+        auto& slot = image.slots[i];
+        slot.meta[kSignal] = std::byte{};
+        if (slot.meta[kEncoded] == kRejected || !SendBytes(slot) ||
+            SendBytes(slot) > kSgeBufferPayloadBytes) {
+            continue;
         }
-        if (!later) { image.slots[i].meta[kSignal] = std::byte{1}; }
+        const auto id = Path(slot.meta);
+        auto it = state.conns.find(id.connId);
+        if (it == state.conns.end() || id.qpId >= it->second->paths.size()) { continue; }
+        auto& path = it->second->paths[id.qpId];
+        if (path.tailSlot == kSlotsPerGroup) { touched[n++] = &path; }
+        path.tailSlot = i;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        image.slots[touched[i]->tailSlot].meta[kSignal] = std::byte{1};
+        touched[i]->tailSlot = kSlotsPerGroup;
     }
 }
 
@@ -150,6 +155,18 @@ bool AivRoceProviderImpl::CopyTailAfterGroup(Stream& stream, const SealedGroup& 
     return true;
 }
 
+bool AivRoceProviderImpl::Stream::ReclaimRejected(RingPosition& head) noexcept
+{
+    // A failed publication poisons subsequent submissions on this stream.
+    // Only skip the rejected suffix after every published group has retired
+    // and H2D no longer holds a reference to the rejected Host image.
+    if (!rejectedTail || *rejectedTail == published || Position(head) != published) { return true; }
+    if (!Synchronize(copy)) { return false; }
+    published = *rejectedTail;
+    Advance(head, published);
+    return true;
+}
+
 bool AivRoceProviderImpl::LaunchKernelIfNeeded() noexcept
 {
     Event* available = nullptr;
@@ -165,11 +182,12 @@ bool AivRoceProviderImpl::LaunchKernelIfNeeded() noexcept
     bool launch = false;
     for (std::size_t i = 0; i < streams.size(); ++i) {
         auto& stream = streams[i];
+        if (!stream.ReclaimRejected(layout.rings[i].host->head)) { return false; }
         // A kernel can time out while an H2D is in flight. Only launch again
-        // for an unpublished copy dependency or a group still to be inserted.
+        // for an unpublished copy, unfinished insertion or outstanding group fence.
         if (!stream.pending) {
             if (pendingEvents[0].pending || pendingEvents[1].pending ||
-                stream.published == Position(layout.rings[i].host->head) || stream.failed) {
+                stream.published == Position(layout.rings[i].host->head)) {
                 continue;
             }
         } else if (!RecordEvent(stream.copied, stream.copy) ||
@@ -226,25 +244,21 @@ Status AivRoceProvider::AsyncSend(const SealedGroup& group, const MemAddr& mirro
                        share.hostAddr == layout.shareAddr.hostAddr &&
                        share.deviceAddr == layout.shareAddr.deviceAddr;
     if (s.sendMode == SendMode::GroupFence) {
-        MarkGroupFence(Sending(layout, group.Id()), group.SlotCount());
+        MarkGroupFence(s, Sending(layout, group.Id()), group.SlotCount());
     }
-    if (!scope || !valid || stream.failed || !s.CopyGroupAsync(stream, group) ||
+    if (!scope || !valid || stream.rejectedTail || !s.CopyGroupAsync(stream, group) ||
         !s.CopyTailAfterGroup(stream, group)) {
-        // No tail was enqueued. Never advance a later device tail across a hole.
-        // Drain earlier copies before recycling any of their Host sources.
+        // No device tail was enqueued for this group. Reject its commands
+        // immediately but keep driving earlier, already visible doorbells.
         const auto code = valid ? StatusCode::IO_ERROR : StatusCode::INVALID_ARGUMENT;
-        if (!scope || !s.SynchronizeAll() || Position(ring.host->head) != stream.published) {
-            stream.failed = true;
-            return {code, {}};
-        }
-        stream.failed = true;
+        stream.rejectedTail = group.Id();
         s.Reject(group, code);
-        Advance(ring.host->head, group.Id());
-        stream.published = group.Id();
+        if (scope) { stream.ReclaimRejected(ring.host->head); }
+        s.wake.notify_one();
         return {code, {}};
     }
-    // The copy owns the send image until head returns. Only publish local
-    // rejects here, leaving remote and CQ outcomes to the response scanner.
+    // The original image stays live until the device returns head. Only
+    // publish local rejects here. The response scanner settles all commands.
     auto image = Sending(layout, group.Id());
     auto replies = Receiving(layout, group.ResponseGroupId());
     for (SlotId i = 0; i < group.SlotCount(); ++i) {

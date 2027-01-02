@@ -4,7 +4,6 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include "kvclient/aiv_roce_provider.h"
 #include "runtime_test.h"
@@ -42,6 +41,7 @@ int main()
 
     // Two Workers have three groups each. A single node keeps all requests on one ring.
     auto config = fixture.Config();
+    config.attrs["io.send.mode"] = "staging_buffer";
     config.attrs["max.inflight.wqe"] = "128";
     config.attrs["sge.group.capacity"] = "32";
     config.attrs["io.prepare.cores.per.send.core"] = "2";
@@ -63,12 +63,14 @@ int main()
     }
     REQUIRE(seen[0].firstCid == 1 && seen[1].firstCid == 1 && seen[2].firstCid == 1);
     REQUIRE(!seen[1].samePayload && !seen[2].samePayload);
-    REQUIRE(seen[3].samePayload && seen[3].firstCid == 4);
+    // The original group has wrapped, but each outstanding SQ position
+    // still owns its own immutable payload, with no extra signaled WQE.
+    REQUIRE(!seen[3].samePayload && seen[3].firstCid == 1);
     REQUIRE(!fixture.peer.commands && !fixture.peer.replies && !fixture.acknowledgments);
     for (auto id : ids) { REQUIRE(!sdk.Check(id)); }
-    std::fflush(stdout);
-
-    // Outstanding requests deliberately have no DMA or CQ completion. A process
-    // boundary keeps this reproducer independent of shutdown's drain requirement.
-    std::_Exit(EXIT_SUCCESS);
+    fixture.releaseHeld = true;
+    for (auto id : ids) { REQUIRE(test::Wait(sdk, id).queryResult->matchedKeyCount == 0); }
+    REQUIRE(fixture.peer.commands == 4 && fixture.peer.replies == 4);
+    REQUIRE(!fixture.peer.sentCompletions && !fixture.acknowledgments);
+    REQUIRE(sdk.Shutdown().ok() && !fixture.peer.liveQueues && !fixture.peer.liveRegions);
 }

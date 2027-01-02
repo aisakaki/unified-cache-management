@@ -6,6 +6,7 @@
 #include "kvclient/aiv_roce_provider.h"
 #include "runtime_test.h"
 #include "stubs/aiv_appliance.h"
+#include "stubs/aiv_runtime.h"
 
 namespace {
 
@@ -110,7 +111,7 @@ void CheckConcurrent(kv::KvClient& client, const kv::RegisteredMemory& mr, uint6
     for (auto& thread : submitters) { thread.join(); }
 }
 
-void RoundTrip()
+void RoundTrip(bool staging)
 {
     AivAppliance fixture;
     kvclient::KvClientInstance client(std::make_unique<kvclient::AivRoceProvider>(), nullptr);
@@ -118,10 +119,11 @@ void RoundTrip()
     // Four concurrent callers can each seal a separate group. Give each Worker
     // four usable groups and a spare. The per-QP SQ window remains 128.
     config.attrs["max.inflight.wqe"] = "256";
+    if (!staging) { config.attrs.erase("io.send.mode"); }
     config.attrs["io.prepare.cores.per.send.core"] = "2";
     REQUIRE(client.Init(config).ok());
     Until([&] { return fixture.peer.handshakes == 1; });
-    CheckWindow(client, fixture);
+    if (staging) { CheckWindow(client, fixture); }
 
     std::array<uint64_t, 48> data{};
     kv::MemoryRegion region{};
@@ -140,6 +142,33 @@ void RoundTrip()
     REQUIRE(!fixture.peer.liveQueues && !fixture.peer.liveRegions);
     REQUIRE(fixture.peer.handshakes == 1 && fixture.peer.commands == fixture.peer.replies);
     REQUIRE(!fixture.peer.errorCompletions && !fixture.drains);
+}
+
+void DelayedGroupFenceFlush()
+{
+    AivAppliance fixture;
+    auto config = fixture.Config();
+    config.attrs.erase("io.send.mode");
+    kvclient::KvClientInstance client(std::make_unique<kvclient::AivRoceProvider>(), nullptr);
+    REQUIRE(client.Init(config).ok());
+    Until([&] { return fixture.peer.handshakes == 1; });
+    const auto before = kvclient::aiv_roce::test::CompletedKernels();
+    fixture.holdFlush = true;
+    fixture.peer.next = kvclient::cpu_roce::CpuRoceAppliance::Fault::FlushCompletion;
+    TaskId id{};
+    REQUIRE(client.QueryAsync("demo", {Key(1)}, id).ok());
+    Until([&] {
+        return fixture.peer.errorCompletions == 1 &&
+               kvclient::aiv_roce::test::CompletedKernels() > before;
+    });
+    REQUIRE(!client.Check(id) && !fixture.acknowledgments);
+    // No second IO to wake the sender. The unreturned group drives the next launch.
+    fixture.holdFlush = false;
+    const auto result = Wait(client, id, kv::StatusCode::PARTIAL_FAILED);
+    REQUIRE(result.entryStatus[0].code == kv::StatusCode::CONNECTION_ERROR);
+    Until([&] { return fixture.acknowledgments == 1; });
+    REQUIRE(fixture.peer.commands == 1 && fixture.flushes == 1 && !fixture.peer.replies);
+    REQUIRE(client.Shutdown().ok());
 }
 
 void GroupFenceSignal()
@@ -179,8 +208,10 @@ void SelectBackend()
 
 int main()
 {
-    RoundTrip();
+    RoundTrip(false);
+    RoundTrip(true);
     GroupFenceSignal();
+    DelayedGroupFenceFlush();
 #ifdef KVCLIENT_ENABLE_AIV_ROCE
     SelectBackend();
 #endif

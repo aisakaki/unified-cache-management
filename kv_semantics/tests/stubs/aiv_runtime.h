@@ -3,12 +3,15 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 namespace kvclient::aiv_roce::test {
 
 // Queue a simulated device operation behind previous work on this stream.
 void Enqueue(void* stream, std::function<void()> fn);
+
+std::uint64_t CompletedKernels() noexcept;
 
 // Fail the nth call after arming, once. Zero disables the fault.
 void FailCopyAsyncOn(std::size_t nth) noexcept;

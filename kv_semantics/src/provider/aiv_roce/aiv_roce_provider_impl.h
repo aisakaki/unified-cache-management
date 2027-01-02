@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include "ascend_memory_backend.h"
 #include "device.h"
@@ -28,6 +29,7 @@ struct AivRoceProviderImpl {
         std::unique_ptr<aiv_roce::Queue> queue;
         std::shared_ptr<std::atomic<bool>> drained{std::make_shared<std::atomic<bool>>(false)};
         uint16_t nextToken{};
+        SlotId tailSlot{kSlotsPerGroup};  // Scratch while marking one sealed group under control.
         bool notified{};
         bool draining{};
     };
@@ -40,6 +42,8 @@ struct AivRoceProviderImpl {
         NegotiatedPath limits;
         std::size_t maxTransfer{};
         MemAddr states{};
+        MemAddr staging{};
+        std::unique_ptr<aiv_roce::Region> stagingRegion;
         MemAddr notices{};
         bool published{};
         bool Close() noexcept;
@@ -59,8 +63,9 @@ struct AivRoceProviderImpl {
         void* copy{};
         void* copied{};
         bool pending{};
-        bool failed{};
         GroupId published{};
+        std::optional<GroupId> rejectedTail;
+        bool ReclaimRejected(RingPosition& head) noexcept;
     };
     struct Event {
         void* handle{};

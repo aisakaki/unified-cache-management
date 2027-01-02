@@ -157,6 +157,7 @@ Status AivRoceProviderImpl::Start(const IoLimits& io, const ConnectionOptions& c
         dst.last = ring.lastSGEGroupId;
         dst.stride = count;
         dst.sgesPerGroup = layout.sgesPerGroup;
+        dst.groupFence = sendMode == SendMode::GroupFence;
     }
     if (!CopyToDevice(rings.deviceAddr, rings.hostAddr, count * sizeof(AivRing))) {
         return {StatusCode::IO_ERROR, {}};
@@ -168,11 +169,13 @@ Status AivRoceProviderImpl::Start(const IoLimits& io, const ConnectionOptions& c
         port.source = source;
         status = OpenDevice(source, config, context.device, port.device);
         if (!status.ok()) { return status; }
-        status = port.device->Register(
-            {kv::MemoryType::DEVICE, reinterpret_cast<uint64_t>(input.mirrorAddr.deviceAddr),
-             sendBytes, context.device},
-            port.send);
-        if (!status.ok()) { return status; }
+        if (sendMode == SendMode::GroupFence) {
+            status = port.device->Register(
+                {kv::MemoryType::DEVICE, reinterpret_cast<uint64_t>(input.mirrorAddr.deviceAddr),
+                 sendBytes, context.device},
+                port.send);
+            if (!status.ok()) { return status; }
+        }
         // Register the mapped VA itself. It is the exact address encoded by BufferManager.
         status = port.device->Register(
             {kv::MemoryType::DEVICE, reinterpret_cast<uint64_t>(input.shareAddr.deviceAddr),

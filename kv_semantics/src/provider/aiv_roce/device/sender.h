@@ -78,13 +78,14 @@ AIV_FN void PollCQE(StatePtr path, InDieIo& io)
             in_die_detail::Publish(path->notice, completion.status, io);
         }
     }
-    if (before != path->consumer) { AckSend(q, path->consumer, io); }
+    if (before == path->consumer) { return; }
+    AckSend(q, path->consumer, io);
     const auto pending = path->doorbelled - path->retired;
     in_die_detail::Publish(path->notice + offsetof(Notice, outstandingSignals),
                            static_cast<uint32_t>(pending > path->unsignaled), io);
 }
 
-AIV_FN void Flush(uint64_t& dirty, InDieIo& io)
+AIV_FN void Flush(AIV_GM AivRing* ring, uint64_t& dirty, InDieIo& io)
 {
     // The list has at most one entry per QP, even for interleaved SGEs.
     while (dirty) {
@@ -92,12 +93,38 @@ AIV_FN void Flush(uint64_t& dirty, InDieIo& io)
         dirty = path->nextDirty;
         RingSend(LoadQueue(path), path->posted, io);
         path->doorbelled = path->posted;
-        // Even a full SQ is polled only on the next unsuccessful insertion.
+        if (path->groupTail) {
+            // No later SEND on this QP belongs to this group. Reuse the
+            // dirty-list link until PollGroup retires this exact SQ tail.
+            path->nextDirty = ring->waiting;
+            ring->waiting = reinterpret_cast<uint64_t>(path);
+        }
         if (path->doorbelled - path->retired > path->unsignaled) {
             in_die_detail::Publish(path->notice + offsetof(Notice, outstandingSignals), uint32_t{1},
                                    io);
         }
     }
+}
+
+// One nonblocking pass. Other Worker rings on this core can keep making
+// progress, and both the slot cursor and the list survive an idle kernel exit.
+AIV_FN bool PollGroup(AIV_GM AivRing* ring, InDieIo& io)
+{
+    auto cursor = ring->waiting;
+    StatePtr previous = nullptr;
+    while (cursor) {
+        auto* path = reinterpret_cast<StatePtr>(cursor);
+        cursor = path->nextDirty;
+        PollCQE(path, io);
+        if (path->retired != path->doorbelled) {
+            previous = path;
+        } else if (previous) {
+            previous->nextDirty = cursor;
+        } else {
+            ring->waiting = cursor;
+        }
+    }
+    return ring->waiting == 0;
 }
 
 AIV_FN void ReturnHead(AIV_GM AivRing* ring, uint64_t id, InDieIo& io)
@@ -165,7 +192,7 @@ AIV_FN bool Step(AIV_GM AivRing* ring, uint64_t table, InDieIo& io)
         auto* path = reinterpret_cast<StatePtr>(queues) + qp;
         if (path->posted - path->retired >= kWindow) {
             // A group may itself exceed the SQ. Submit its prefix before polling.
-            Flush(dirty, io);
+            Flush(ring, dirty, io);
             PollCQE(path, io);
             if (path->posted - path->retired >= kWindow) { return start != ring->nextSlot; }
         }
@@ -173,17 +200,26 @@ AIV_FN bool Step(AIV_GM AivRing* ring, uint64_t table, InDieIo& io)
             path->nextDirty = dirty;
             dirty = reinterpret_cast<uint64_t>(path);
         }
-        const bool signal =
-            ++path->unsignaled == kWindow || Read<uint8_t>(sge + hostwire::kSignal) != 0;
+        const bool marked = Read<uint8_t>(sge + hostwire::kSignal) != 0;
+        path->groupTail = ring->groupFence && marked;
+        // An intermediate full-window completion permits another insertion.
+        // Only a marked group tail is allowed to release the original image.
+        const bool signal = ++path->unsignaled == kWindow || marked;
         if (signal) { path->unsignaled = 0; }
-        path->response[path->posted % kWindow] = address;
-        WriteSend(LoadQueue(path), path->posted, sge + kSgeBufferPayloadOffset, bytes, path->lkey,
-                  signal);
+        const auto index = path->posted % kWindow;
+        path->response[index] = address;
+        uint64_t payload = sge + kSgeBufferPayloadOffset;
+        if (!ring->groupFence) {
+            const auto staging = path->staging + uint64_t{index} * kSgeBufferPayloadBytes;
+            StagePayload(staging, payload, bytes, io);
+            payload = staging;
+        }
+        WriteSend(LoadQueue(path), path->posted, payload, bytes, path->lkey, signal);
         ++path->posted;
     }
-    Flush(dirty, io);
+    Flush(ring, dirty, io);
+    if (ring->waiting && !PollGroup(ring, io)) { return start != ring->nextSlot; }
     ring->nextSlot = 0;
-    // This is send-ring consumption, not a business completion or a DMA fence.
     ReturnHead(ring, group, io);
     return true;
 }

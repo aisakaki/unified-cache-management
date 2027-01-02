@@ -12,6 +12,7 @@
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include "buffer/host_wire.h"
 #include "provider/aiv_roce/runtime.h"
 
 namespace kvclient::aiv_roce {
@@ -149,6 +150,15 @@ ScopedContext::~ScopedContext()
     if (changed_) { current = previous_; }
 }
 
+Status AllocateDevice(std::size_t bytes, MemAddr& out)
+{
+    if (Trigger(failAllocate)) { return {StatusCode::RESOURCE_BUSY, {}}; }
+    auto* device = ::operator new(bytes, kAlignment, std::nothrow);
+    if (!device) { return {StatusCode::RESOURCE_BUSY, {}}; }
+    out = {nullptr, device};
+    return Status::OK();
+}
+
 Status Allocate(std::size_t bytes, MemType type, MemAddr& out)
 {
     if (!bytes || (type != MemType::Share && type != MemType::Mirror)) {
@@ -193,7 +203,16 @@ bool CopyAsync(void* stream, void* dst, const void* src, std::size_t bytes) noex
     }
     try {
         // Read the source on execution to exercise the caller's buffer lifetime.
-        test::Enqueue(stream, [=] { std::memcpy(dst, src, bytes); });
+        test::Enqueue(stream, [=] {
+            // A running kernel can poll the tail while the copy stream
+            // publishes it. Pair its acquire load with a single release store.
+            if (bytes == sizeof(RingPosition)) {
+                hostwire::Advance(*static_cast<RingPosition*>(dst),
+                                  static_cast<const RingPosition*>(src)->groupId);
+            } else {
+                std::memcpy(dst, src, bytes);
+            }
+        });
         return true;
     } catch (...) {
         return false;

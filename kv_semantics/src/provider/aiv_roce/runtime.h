@@ -30,6 +30,8 @@ private:
 };
 
 Status Allocate(std::size_t bytes, MemType, MemAddr&);
+// Device-only allocation. Release as a mirror with an empty host side.
+Status AllocateDevice(std::size_t bytes, MemAddr&);
 bool Release(MemType, MemAddr&) noexcept;
 bool CopyToDevice(void* dst, const void* src, std::size_t bytes) noexcept;
 bool CopyAsync(void* stream, void* dst, const void* src, std::size_t bytes) noexcept;

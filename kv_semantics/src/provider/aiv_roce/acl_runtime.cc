@@ -98,6 +98,15 @@ ScopedContext::~ScopedContext()
     if (changed_) { (void)aclrtSetCurrentContext(previous_); }
 }
 
+Status AllocateDevice(std::size_t bytes, MemAddr& out)
+{
+    void* device{};
+    const auto rc = aclrtMalloc(&device, bytes, ACL_MEM_TYPE_HIGH_BAND_WIDTH);
+    if (rc != ACL_SUCCESS) { return Failure("aclrtMalloc", rc); }
+    out = {nullptr, device};
+    return Status::OK();
+}
+
 Status Allocate(std::size_t bytes, MemType type, MemAddr& out)
 {
     if (!bytes || (type != MemType::Mirror && type != MemType::Share) ||

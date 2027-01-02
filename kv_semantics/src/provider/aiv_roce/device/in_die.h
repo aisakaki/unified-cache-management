@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#if !defined(KVCLIENT_AIV_DEVICE) && !defined(__CCE_AICORE__)
+#include <cstring>
+#endif
 #include "in_die_types.h"
 
 #if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
@@ -15,12 +18,13 @@
 
 namespace kvclient::aiv_roce {
 
-// One scratch area per AIV core. Both views can alias because each doorbell
-// write completes before returning. The event ID is reserved by the caller.
+// The two doorbell views can alias because each write completes before
+// returning. StagingBuffer uses a separate payload scratch area per core.
 struct InDieIo {
 #if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
     AscendC::LocalTensor<uint64_t>& doorbell;
     AscendC::LocalTensor<uint32_t>& record;
+    AscendC::LocalTensor<uint8_t>& payload;
     uint32_t eventId;
 #endif
 };
@@ -79,6 +83,30 @@ KVCLIENT_IN_DIE_FN void Publish(uint64_t address, T value, InDieIo& io)
 }
 
 }  // namespace in_die_detail
+
+// Only StagingBuffer uses the per-QP image. Finish the exact byte range
+// before publishing the WQE and before reusing this core's scratch space.
+KVCLIENT_IN_DIE_FN void StagePayload(uint64_t destination, uint64_t source, uint32_t bytes,
+                                     InDieIo& io)
+{
+#if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
+    AscendC::GlobalTensor<uint8_t> src;
+    AscendC::GlobalTensor<uint8_t> dst;
+    src.SetGlobalBuffer(reinterpret_cast<KVCLIENT_IN_DIE_GM uint8_t*>(source));
+    dst.SetGlobalBuffer(reinterpret_cast<KVCLIENT_IN_DIE_GM uint8_t*>(destination));
+    AscendC::DataCopyExtParams span{1, bytes, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+    AscendC::DataCopyPad(io.payload, src, span, pad);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(io.eventId);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(io.eventId);
+    AscendC::DataCopyPad(dst, io.payload, span);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(io.eventId);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(io.eventId);
+#else
+    (void)io;
+    std::memcpy(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes);
+#endif
+}
 
 // Validate once before publishing this QP. The single-SGE RC layout fits one
 // cache line. Keep SQ and CQ dimensions independent of the client credit limit.

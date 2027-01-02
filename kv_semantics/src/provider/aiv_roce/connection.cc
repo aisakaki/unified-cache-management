@@ -14,7 +14,10 @@ bool AivRoceProviderImpl::Connection::Close() noexcept
         if (path.queue && !path.queue->Close()) { return false; }
         path.queue.reset();
     }
-    return Release(MemType::Mirror, states) && Release(MemType::Share, notices);
+    if (stagingRegion && !stagingRegion->Deregister()) { return false; }
+    stagingRegion.reset();
+    return Release(MemType::Mirror, staging) && Release(MemType::Mirror, states) &&
+           Release(MemType::Share, notices);
 }
 
 AivRoceProviderImpl::Connection::~Connection() { Close(); }
@@ -26,6 +29,18 @@ Status AivRoceProviderImpl::MapCommunicationResources(Connection& c)
     if (!status.ok()) { return status; }
     status = Allocate(n * sizeof(Notice), MemType::Share, c.notices);
     if (!status.ok()) { return status; }
+    constexpr std::size_t perQp = kWindow * kSgeBufferPayloadBytes;
+    if (sendMode == SendMode::StagingBuffer) {
+        // One image per live SQ position. Do not allocate a duplicate Host mirror.
+        const auto bytes = n * perQp;
+        status = AllocateDevice(bytes, c.staging);
+        if (!status.ok()) { return status; }
+        status = ports[c.port].device->Register(
+            {kv::MemoryType::DEVICE, reinterpret_cast<uint64_t>(c.staging.deviceAddr), bytes,
+             context.device},
+            c.stagingRegion);
+        if (!status.ok()) { return status; }
+    }
     auto* initial = ::new (c.states.hostAddr) QueueState[n]{};
     ::new (c.notices.hostAddr) Notice[n]{};
     for (std::size_t i = 0; i < n; ++i) {
@@ -36,7 +51,12 @@ Status AivRoceProviderImpl::MapCommunicationResources(Connection& c)
         }
         initial[i].queue = hardware;
         initial[i].notice = reinterpret_cast<uint64_t>(c.notices.deviceAddr) + i * sizeof(Notice);
-        initial[i].lkey = ports[c.port].send->lkey;
+        if (sendMode == SendMode::StagingBuffer) {
+            initial[i].staging = reinterpret_cast<uint64_t>(c.staging.deviceAddr) + i * perQp;
+            initial[i].lkey = c.stagingRegion->lkey;
+        } else {
+            initial[i].lkey = ports[c.port].send->lkey;
+        }
     }
     if (!CopyToDevice(c.states.deviceAddr, initial, n * sizeof(QueueState))) {
         return {StatusCode::IO_ERROR, {}};
@@ -55,6 +75,22 @@ bool AivRoceProviderImpl::Unmap(Connection& c) noexcept
         // CM retires the ID only after settlement. The last operator may still
         // be advancing its head, so fence it before invalidating the table entry.
         if (!SynchronizeAll()) { return false; }
+        if (sendMode == SendMode::GroupFence) {
+            // Business replies may beat local CQEs. A suspended ring still
+            // links to these QP states until the AIV consumes the tail CQEs.
+            const auto* notices = static_cast<const Notice*>(c.notices.hostAddr);
+            auto pending = [&] {
+                for (std::size_t i = 0; i < c.paths.size(); ++i) {
+                    if (__atomic_load_n(&notices[i].outstandingSignals, __ATOMIC_ACQUIRE)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (pending() && (!LaunchKernelIfNeeded() || !SynchronizeAll() || pending())) {
+                return false;
+            }
+        }
         auto* entry = static_cast<ConnectionEntry*>(directory.hostAddr) + c.id;
         *entry = {};
         auto* device = static_cast<ConnectionEntry*>(directory.deviceAddr) + c.id;

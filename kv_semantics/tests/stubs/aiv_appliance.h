@@ -20,6 +20,7 @@ struct AivAppliance {
     cpu_roce::CpuRoceAppliance peer{128};
     // Set before Init to delay all NIC reads. Each doorbell exposes the outstanding WQEs.
     std::function<void(const cpu_roce::Packet*, unsigned)> observeHeld;
+    std::atomic<bool> releaseHeld{false};
     std::atomic<bool> holdFlush{false};
     std::atomic<unsigned> sqWraps{0};
     std::atomic<unsigned> acknowledgments{0};
