@@ -323,8 +323,9 @@ std::uint64_t PollSend(Resources& resources, std::size_t expected, std::uint64_t
     std::vector<ibv_wc> completions(32);
     std::size_t completed = 0;
     while (completed < expected) {
-        const int count = ibv_poll_cq(resources.sendCq, static_cast<int>(completions.size()),
-                                      completions.data());
+        const auto remaining = expected - completed;
+        const int pollCount = static_cast<int>(std::min<std::size_t>(remaining, completions.size()));
+        const int count = ibv_poll_cq(resources.sendCq, pollCount, completions.data());
         if (count < 0) { Fail("ibv_poll_cq send"); }
         if (count == 0) {
             std::this_thread::yield();

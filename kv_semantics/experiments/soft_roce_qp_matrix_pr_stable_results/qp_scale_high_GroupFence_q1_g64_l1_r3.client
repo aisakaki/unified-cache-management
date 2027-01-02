@@ -1,0 +1,1 @@
+client mode=GroupFence qps=1 groups=64 wqes=64 elapsed_ms=0.407389 throughput_mwqe_s=0.157098 p50_group_us=5.5925 p99_group_us=27.6963 cqe_count=64 cpu_percent=109.379 cpu_ns_per_wqe=6962.5 copied_bytes=0
