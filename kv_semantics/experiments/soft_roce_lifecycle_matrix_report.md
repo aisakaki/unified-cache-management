@@ -106,6 +106,30 @@ software transport. At sixty-four groups, the repeated copy and extra signal
 periods become visible. This is why the pressure test must keep the group shape
 constant while changing the number of groups.
 
+### 1024-QP SGEGroup extreme
+
+This additional smoke test models one SGEGroup containing one WQE on each of
+1024 QPs. It uses eight groups, `wqes-per-group=1024`, and `rx-depth=128`, so
+each QP has eight WQEs over the whole run. It completed on the same real RXE
+device.
+
+| Mode | Throughput (MWQE/s) | p50 group latency (us) | p99 group latency (us) | CQEs | CPU ns/WQE | Copied bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GroupFence | 0.133755 | 7589.30 | 8474.66 | 8192 | 7476.60 | 0 |
+| StagingBuffer | 0.119597 | 8449.90 | 9159.64 | 1024 | 8361.79 | 34,078,720 |
+
+Here GroupFence produces 1024 CQEs per SGEGroup, exactly one signaled tail per
+QP. StagingBuffer produces only one final CQE per QP because no QP reaches the
+128-WQE period. GroupFence is nevertheless about 11.8% faster in this run,
+because the StagingBuffer path copies every payload. This is a useful extreme
+case because it demonstrates that fewer CQEs do not automatically imply lower
+end-to-end cost.
+
+The 1024-QP run is a transport stress case. The current KVClient configuration
+still limits a single connection to 256 DataQPs, so production would reach this
+aggregate QP count through multiple connections unless that interface limit is
+changed.
+
 ## Recommended test case for future comparisons
 
 Use the three-row boundary test first, then the fixed-total-work QP sweep.
