@@ -38,6 +38,7 @@ public:
     std::atomic<bool> failSendReleaseOnce{false};
     std::atomic<bool> holdDrain{false};
     std::atomic<bool> holdSendCompletions{false};
+    std::atomic<unsigned> holdCompletionQp{UINT32_MAX};
     std::atomic<bool> holdPostReturn{false};
     std::atomic<unsigned> handshakes{0};
     std::atomic<unsigned> commands{0};
@@ -55,6 +56,8 @@ public:
     std::atomic<unsigned> liveQueues{0};
     std::atomic<unsigned> failedQueues{0};  // Live queues in ERR, including drained ones.
     std::atomic<unsigned> liveRegions{0};
+    std::atomic<unsigned> directSends{0};
+    std::atomic<std::uintptr_t> lastSource[2]{};
 
     struct Impl;
 

@@ -179,6 +179,8 @@ timeout -k 5s 180s build/kvclient-roce/kvclient_rxe_appliance 192.0.2.20 18001 r
 timeout -k 5s 180s build/kvclient-roce/kvclient_rxe_client 192.0.2.10 192.0.2.20 18001 1 8195
 ```
 
+客户端默认使用 `group_fence`。测试 `staging_buffer` 时，在客户端命令末尾追加
+`--staging-buffer`，若同时测试恢复则放在 `--recover` 之后。
 每次运行重新启动盘框。测试用一条 M800 数据 QP，四个不同的 8 字节 Key，独立的
 读写 MR 和 16 字节远端偏移。覆盖部分命中、未命中条目不改写、128 条发送后的 SQ 复用、
 删除及注销。成功要求两个进程都以 0 退出，客户端打印 `RXE client PASS`，盘框统计 `commands=136 replies=136`、

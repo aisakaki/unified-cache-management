@@ -93,8 +93,8 @@ struct Adapter {
     std::atomic<bool> stopping{false};
     std::thread events;
 
-    // Non-inline SENDs borrow registered memory in this PD until their SQ
-    // sequence is retired. Idle QPs do not pin a private copy of an entire SQ.
+    // StagingBuffer borrows registered memory for non-inline SENDs until
+    // their SQ sequence retires. GroupFence never needs this pool.
     struct SendBlock {
         alignas(64) std::array<std::array<std::byte, kMaxRequest>, kSqDepth> bytes;
         ibv_mr* mr;
@@ -234,9 +234,10 @@ public:
         while (!Deregister()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     }
 
-    Status Register(const MemoryRegion& memory)
+    Status Register(const MemoryRegion& memory, bool localOnly)
     {
-        mr_ = ibv_reg_mr(adapter_->pd, reinterpret_cast<void*>(memory.addr), memory.size, kAccess);
+        mr_ = ibv_reg_mr(adapter_->pd, reinterpret_cast<void*>(memory.addr), memory.size,
+                         localOnly ? 0 : kAccess);
         if (!mr_) {
             // There is no portable verbs capability bit for CUDA or Ascend peer memory.
             // Registration of the actual device pointer is the capability probe. A driver
@@ -244,19 +245,18 @@ public:
             // generic transport failure, so callers can select staging or another provider.
             const int error = errno;
             if (memory.memoryType == kv::MemoryType::DEVICE &&
-                (error == EINVAL || error == ENODEV || error == ENOSYS ||
-                 error == EOPNOTSUPP
+                (error == EINVAL || error == ENODEV || error == ENOSYS || error == EOPNOTSUPP
 #if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
                  || error == ENOTSUP
 #endif
                  )) {
-                return Status::Error(
-                    StatusCode::BUFFER_NOT_SUPPORTED,
-                    "RoCE device memory is not DMA-visible to this NIC");
+                return Status::Error(StatusCode::BUFFER_NOT_SUPPORTED,
+                                     "RoCE device memory is not DMA-visible to this NIC");
             }
             return Failure("ibv_reg_mr(application)", error);
         }
         rkey = mr_->rkey;
+        lkey = mr_->lkey;
         return Status::OK();
     }
 
@@ -265,6 +265,7 @@ public:
         if (mr_ && ibv_dereg_mr(mr_) != 0) { return false; }
         mr_ = nullptr;
         rkey = 0;
+        lkey = 0;
         return true;
     }
 
@@ -398,14 +399,16 @@ public:
                 return 0;
             }
             used[slot] = true;
-            if (packet.size > inlineBytes_) { ++needed; }
+            if (!packet.source && packet.size > inlineBytes_) { ++needed; }
         }
         std::array<ibv_sge, kSqDepth> borrowed;
-        if (!adapter_->Acquire(borrowed.data(), needed)) { return 0; }
+        if (needed && !adapter_->Acquire(borrowed.data(), needed)) { return 0; }
         for (std::size_t i = 0; i < count; ++i) {
             const auto& packet = packets[i];
-            const bool inlineSend = packet.size <= inlineBytes_;
-            if (inlineSend) {
+            const bool inlineSend = !packet.source && packet.size <= inlineBytes_;
+            if (packet.source) {
+                sges[i] = {reinterpret_cast<std::uintptr_t>(packet.bytes), 0, packet.source->lkey};
+            } else if (inlineSend) {
                 sges[i] = {reinterpret_cast<std::uintptr_t>(packet.bytes), 0, 0};
             } else {
                 auto& slot = outstanding_[packet.sequence % kSqDepth];
@@ -593,7 +596,8 @@ public:
         local.qpRdAtom = info.qpRdAtom;
     }
 
-    Status Register(const MemoryRegion& memory, std::unique_ptr<Region>& out) override
+    Status Register(const MemoryRegion& memory, std::unique_ptr<Region>& out,
+                    bool localOnly) override
     {
         if (adapter_->fatal || adapter_->stopping) { return {StatusCode::CONNECTION_ERROR, {}}; }
         if (memory.deviceId < -1) { return {StatusCode::INVALID_ARGUMENT, {}}; }
@@ -608,7 +612,7 @@ public:
         }
         auto region = std::unique_ptr<VerbsRegion>(new (std::nothrow) VerbsRegion(adapter_));
         if (!region) { return {StatusCode::RESOURCE_BUSY, {}}; }
-        auto status = region->Register(memory);
+        auto status = region->Register(memory, localOnly);
         if (status.ok()) { out = std::move(region); }
         return status;
     }

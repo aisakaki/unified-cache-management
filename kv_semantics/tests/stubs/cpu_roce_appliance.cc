@@ -286,6 +286,7 @@ struct LoopQueue final : Queue {
         REQUIRE(index < local.totalQpNum && index < remote.totalQpNum);
         REQUIRE(local.qpn[index] == number && remote.qpn[index] == number + 0x1000);
         REQUIRE(remote.gid[15] == 2 && remote.startPsn == 0x38271);
+        qpIndex = index;
         connected = true;
         return Status::OK();
     }
@@ -301,6 +302,18 @@ struct LoopQueue final : Queue {
         bool failChain = false;
         for (std::size_t i = 0; i < count; ++i) {
             const auto& packet = packets[i];
+            if (packet.source) {
+                const auto& registration = peer.regions.at(packet.source->lkey);
+                REQUIRE(registration.first == domain);
+                const auto& mr = registration.second;
+                const auto address = reinterpret_cast<std::uintptr_t>(packet.bytes);
+                REQUIRE(address >= mr.addr && packet.size <= mr.size &&
+                        address - mr.addr <= mr.size - packet.size);
+                ++stats.directSends;
+            }
+            if (qpIndex < 2) {
+                stats.lastSource[qpIndex] = reinterpret_cast<std::uintptr_t>(packet.bytes);
+            }
             const auto cid = Word(packet.bytes) >> 16;
             if (lastCid == UINT16_MAX && cid == 1) { ++stats.cidWraps; }
             lastCid = cid;
@@ -357,8 +370,9 @@ struct LoopQueue final : Queue {
             (event = peer.owner.nextEvent.exchange(kNoDeviceEvent)) != kNoDeviceEvent) {
             return -1;
         }
-        if (!draining && peer.owner.holdSendCompletions && !completions.empty() &&
-            completions.front().type == Completion::Type::Sent) {
+        if (!draining &&
+            (peer.owner.holdSendCompletions || peer.owner.holdCompletionQp == qpIndex) &&
+            !completions.empty() && completions.front().type == Completion::Type::Sent) {
             return 0;
         }
         auto count = std::min(capacity, completions.size());
@@ -398,6 +412,7 @@ struct LoopQueue final : Queue {
     Peer& peer;
     const unsigned domain;
     const unsigned number;
+    unsigned qpIndex{};
     unsigned lastCid{};
     std::uint32_t event{kNoDeviceEvent};
     bool connected{}, draining{}, drained{}, closed{};
@@ -411,7 +426,7 @@ struct LoopDevice final : Device {
         return !peer.owner.failSendReleaseOnce.exchange(false);
     }
     void Describe(roce::QpInfo& local) const noexcept override { SetIdentity(local, 1); }
-    Status Register(const MemoryRegion& mr, std::unique_ptr<Region>& out) override
+    Status Register(const MemoryRegion& mr, std::unique_ptr<Region>& out, bool localOnly) override
     {
         REQUIRE(mr.addr && mr.size &&
                 (mr.memoryType == kv::MemoryType::HOST ||
@@ -421,6 +436,7 @@ struct LoopDevice final : Device {
         {
             std::lock_guard<std::mutex> guard(peer.mutex);
             region->rkey = peer.nextKey++;
+            if (localOnly) { region->lkey = region->rkey; }
             REQUIRE(peer.regions.emplace(region->rkey, std::make_pair(domain, mr)).second);
             ++peer.owner.liveRegions;
         }

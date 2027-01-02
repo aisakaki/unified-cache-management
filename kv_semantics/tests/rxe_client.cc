@@ -199,16 +199,20 @@ void Run(const kv::KvClientConfig& config, std::size_t bytes, bool recover)
 
 int main(int argc, char** argv)
 {
+    const bool staging = argc > 1 && std::string_view(argv[argc - 1]) == "--staging-buffer";
+    if (staging) { --argc; }
     const bool recover = argc == 7 && std::string_view(argv[6]) == "--recover";
     if (argc != 5 && argc != 6 && !recover) {
         std::cerr << "usage: " << argv[0]
                   << " <local-ipv4> <destination-ipv4> <tcp-port> <gid-index> [bytes-per-value "
-                     "[--recover]]\n";
+                     "[--recover]] [--staging-buffer]\n";
         return 2;
     }
     try {
         // The appliance limits values, including the remote offset, to 1 MiB.
-        Run(Config(argv), argc >= 6 ? Number(argv[5], 1, (1U << 20) - 16) : 64, recover);
+        auto config = Config(argv);
+        if (staging) { config.attrs["io.send.mode"] = "staging_buffer"; }
+        Run(config, argc >= 6 ? Number(argv[5], 1, (1U << 20) - 16) : 64, recover);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "RXE client failed: " << error.what() << '\n';

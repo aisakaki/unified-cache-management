@@ -185,7 +185,7 @@ int ibv_dealloc_pd(ibv_pd*)
 ibv_mr* ibv_reg_mr(ibv_pd*, void* address, std::size_t length, int access)
 {
     lastRegistrationAddress = address;
-    if (length == kSqDepth * kMaxRequest) {
+    if (length == kSqDepth * kMaxRequest || length == 2 * kMaxRequest) {
         REQUIRE(!access);
         if (failRegister) { return nullptr; }
     } else {
@@ -381,6 +381,32 @@ void CheckLifetime(Device& device)
     REQUIRE(queue->Connect({}, {}, 0).code == StatusCode::CONNECTION_ERROR);
     failDestroy = false;
     REQUIRE(queue->Close() && queue->Close() && !regions && !queues && !cqs);
+}
+
+void CheckGroupFence(Device& device)
+{
+    auto queue = Connected(device);
+    std::array<std::byte, 2 * kMaxRequest> ring{};
+    MemoryRegion source{};
+    source.addr = reinterpret_cast<std::uintptr_t>(ring.data());
+    source.size = ring.size();
+    std::unique_ptr<Region> mr;
+    REQUIRE(device.Register(source, mr, true).ok() && regions == 1);
+    Packet packets[] = {
+        {1, 16,          false, ring.data(),               mr.get()},
+        {2, kMaxRequest, true,  ring.data() + kMaxRequest, mr.get()}
+    };
+    // Neither an inline-sized command nor a full payload may borrow a staging MR.
+    failRegister = true;
+    REQUIRE(queue->Post(packets, 2) == 2 && sent.size() == 2 && regions == 1);
+    failRegister = false;
+    for (std::size_t i = 0; i < sent.size(); ++i) {
+        REQUIRE(sent[i].addr == reinterpret_cast<std::uintptr_t>(packets[i].bytes));
+        REQUIRE(sent[i].lkey == mr->lkey && sent[i].length == packets[i].size);
+    }
+    Completion done[2]{};
+    REQUIRE(queue->Poll(done, 2) == 1 && done[0].sequence == 2);
+    REQUIRE(queue->Close() && mr->Deregister() && !regions);
 }
 
 void CheckPosting(Device& device)
@@ -617,6 +643,7 @@ int main()
 {
     auto device = Open();
     CheckLifetime(*device);
+    CheckGroupFence(*device);
     CheckPosting(*device);
     CheckDrain(*device);
     failDereg = true;

@@ -217,6 +217,8 @@ timeout -k 5s 180s build/kvclient-roce/kvclient_rxe_appliance 192.0.2.20 18001 r
 timeout -k 5s 180s build/kvclient-roce/kvclient_rxe_client 192.0.2.10 192.0.2.20 18001 1 8195
 ```
 
+The client defaults to `group_fence`. To exercise `staging_buffer`, append
+`--staging-buffer` to the client command, after `--recover` when testing recovery.
 Restart the appliance for each run. This case uses one M800 data QP, four
 distinct 8-byte keys, independent read and write MRs, and a 16-byte remote offset.
 It checks partial hits, untouched miss buffers, SQ reuse after 128 sends, deletion

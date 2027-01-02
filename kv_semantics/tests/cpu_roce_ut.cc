@@ -132,7 +132,7 @@ void Lifecycle()
     REQUIRE(provider.WaitQPEvent(event).code == StatusCode::TIMEOUT);
     REQUIRE(provider.AsyncSend({}, layout.mirrorAddr, layout.shareAddr).code ==
             StatusCode::INVALID_ARGUMENT);
-    REQUIRE(peer.liveRegions == 2);
+    REQUIRE(peer.liveRegions == 4);
     ConnectionSpec spec{};
     spec.id = 12;
     spec.target = Target::M800;
@@ -152,7 +152,7 @@ void Lifecycle()
     REQUIRE(provider.RegisterRegions({&mr, 1}, records).code == StatusCode::INVALID_ARGUMENT);
     std::uint64_t value = 777;
     mr.addr = reinterpret_cast<std::uintptr_t>(&value);
-    REQUIRE(provider.RegisterRegions({&mr, 1}, records).ok() && peer.liveRegions == 4);
+    REQUIRE(provider.RegisterRegions({&mr, 1}, records).ok() && peer.liveRegions == 6);
 
     // Both the data key and the response key must belong to the SECOND port's PD.
     ResolvedIo data{};
@@ -286,9 +286,9 @@ void Lifecycle()
     REQUIRE(provider.DeleteConnection(spec.id).ok());
     REQUIRE(provider.DeleteConnection(spec.id).code == StatusCode::NOT_FOUND);
     peer.failSendReleaseOnce = true;
-    REQUIRE(provider.Shutdown().code == StatusCode::IO_ERROR && peer.liveRegions == 2);
+    REQUIRE(provider.Shutdown().code == StatusCode::IO_ERROR && peer.liveRegions == 4);
     peer.failDeregisterOnce = true;
-    REQUIRE(provider.Shutdown().code == StatusCode::IO_ERROR && peer.liveRegions == 2);
+    REQUIRE(provider.Shutdown().code == StatusCode::IO_ERROR && peer.liveRegions == 4);
     REQUIRE(provider.Init(io, options, layout).code == StatusCode::RESOURCE_BUSY);
     REQUIRE(buffers.Shutdown().code == StatusCode::RESOURCE_BUSY);
     REQUIRE(provider.Shutdown().ok() && !peer.liveQueues && !peer.liveRegions);

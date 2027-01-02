@@ -84,16 +84,20 @@ void CpuRoceProviderImpl::SenderLooper(std::size_t id)
         sender.front = (sender.front + 1) % groups.size();
         --sender.count;
         lock.unlock();
-        // Seal publishes tail before AsyncSend. One Worker owns the ring,
-        // and its FIFO descriptor must name the next entry after head.
+        // Track submission separately so an outstanding tail CQE alone does
+        // not prevent posting a later group from the same Worker.
         const auto& ring = layout.rings[group.Worker()];
-        const auto head = Position(ring.host->head);
-        const auto next = head == ring.lastSGEGroupId ? ring.firstSGEGroupId : head + ring.stride;
-        if (head == Position(ring.host->tail) || next != group.Id()) { continue; }
+        const auto cursor = fences ? submitted[group.Worker()] : Position(ring.host->head);
+        const auto next =
+            cursor == ring.lastSGEGroupId ? ring.firstSGEGroupId : cursor + ring.stride;
+        if (cursor == Position(ring.host->tail) || next != group.Id()) { continue; }
         Send(group, sender, invalid);
-        // Post has consumed each command image. No NIC or sender may keep
-        // a pointer into the original SGEGroup after this store.
-        Advance(ring.host->head, next);
+        if (fences) {
+            submitted[group.Worker()] = next;
+            fences[next].pending.fetch_sub(1, std::memory_order_release);
+        } else {
+            Advance(ring.host->head, next);
+        }
     }
 }
 
@@ -150,9 +154,10 @@ void CpuRoceProviderImpl::Send(const SealedGroup& group, Sender& sender, bool in
         const auto pos = chain.first + chain.count;
         auto& packet = sender.packets[pos];
         packet.bytes = slot.payload;
+        packet.source = ports[connection->port].send.get();
         packet.size = bytes;
-        packet.signaled = limits.sendMode == SendMode::StagingBuffer &&
-                          slot.meta[kSignal] != std::byte{};
+        packet.signaled =
+            limits.sendMode == SendMode::StagingBuffer && slot.meta[kSignal] != std::byte{};
         prepared[pos] = i;
         ++chain.count;
     }
@@ -170,7 +175,7 @@ void CpuRoceProviderImpl::Send(const SealedGroup& group, Sender& sender, bool in
     for (const auto& chain : sender.chains) {
         if (!chain.count) { continue; }
         Submit(chain, group.ResponseGroupId(), prepared.data() + chain.first,
-               sender.packets.get() + chain.first);
+               sender.packets.get() + chain.first, fences ? &fences[group.Id()] : nullptr);
     }
     sender.chains.clear();
 }
@@ -227,7 +232,7 @@ StatusCode CpuRoceProvider::AcquireCommandResources(PathId id, const SlotKey& sl
 }
 
 void CpuRoceProviderImpl::Submit(const Chain& batch, WRGroupId group, const SlotId* entries,
-                                 cpu_roce::Packet* chain) noexcept
+                                 cpu_roce::Packet* chain, GroupFence* fence) noexcept
 {
     auto& connection = *batch.connection;
     auto& path = connection.paths[batch.qp];
@@ -281,6 +286,16 @@ void CpuRoceProviderImpl::Submit(const Chain& batch, WRGroupId group, const Slot
                     Finish(path, index, replies.slots[index % layout.sgesPerGroup], false);
                 }
                 path.posted -= staged - prefix;
+                // The rejected suffix may include the only signaled tail. An
+                // accepted unsignaled prefix needs a proven drain, even if its
+                // business replies have already arrived.
+                if (fence && path.unsignaled) { ReportFault(path); }
+            }
+            // Poll and Close take this same connection lock. Even an unknown
+            // accepted extent must retain the whole prefix until a safe close.
+            if (fence && accepted != 0) {
+                fence->pending.fetch_add(1, std::memory_order_relaxed);
+                path.fences[path.posted % cpu_roce::kSqDepth] = fence;
             }
             chain += staged;
         }
@@ -347,6 +362,38 @@ void CpuRoceProviderImpl::ReportFault(Path& path) noexcept
     changed.notify_all();
 }
 
+void CpuRoceProviderImpl::Retire(Path& path, std::uint64_t sequence) noexcept
+{
+    // A signaled CQE covers preceding unsignaled sends on this SQ only.
+    if (fences) {
+        for (auto i = path.retired; i != sequence; ++i) {
+            auto& fence = path.fences[(i + 1) % cpu_roce::kSqDepth];
+            if (!fence) { continue; }
+            fence->pending.fetch_sub(1, std::memory_order_release);
+            fence = nullptr;
+        }
+    }
+    path.retired = sequence;
+}
+
+bool CpuRoceProviderImpl::Reclaim(WorkerId worker) noexcept
+{
+    // Another QP can complete a later group first. Never skip a live ring entry.
+    const auto& ring = layout.rings[worker];
+    auto head = Position(ring.host->head);
+    bool progress = false;
+    while (head != Position(ring.host->tail)) {
+        const auto next = head == ring.lastSGEGroupId ? ring.firstSGEGroupId : head + ring.stride;
+        auto& pending = fences[next].pending;
+        if (pending.load(std::memory_order_acquire)) { break; }
+        pending.store(1, std::memory_order_relaxed);
+        Advance(ring.host->head, next);
+        head = next;
+        progress = true;
+    }
+    return progress;
+}
+
 void CpuRoceProviderImpl::FinishDrain(Path& path) noexcept
 {
     // Only error CQEs need a writeback. Other outstanding slots are checked by
@@ -360,7 +407,7 @@ void CpuRoceProviderImpl::FinishDrain(Path& path) noexcept
         auto& slot = Receiving(layout, group).slots[index % layout.sgesPerGroup];
         Finish(path, index, slot, layout.replyReady(slot, responses[index].token));
     }
-    path.retired = path.posted;
+    Retire(path, path.posted);
     path.drained->store(true, std::memory_order_release);
 }
 
@@ -420,7 +467,7 @@ bool CpuRoceProviderImpl::Poll(Path& path) noexcept
             auto& slot = Receiving(layout, group).slots[index % layout.sgesPerGroup];
             Finish(path, index, slot, layout.replyReady(slot, responses[index].token));
         }
-        path.retired = event.sequence;
+        Retire(path, event.sequence);
     }
     if (drained) {
         path.state = State::Drained;
@@ -454,6 +501,7 @@ void CpuRoceProviderImpl::CQELooper(WorkerId worker)
             }
             if (count < peers.size()) { break; }
         }
+        if (fences) { progress |= Reclaim(worker); }
         if (!progress) { std::this_thread::sleep_for(50us); }
     }
 }

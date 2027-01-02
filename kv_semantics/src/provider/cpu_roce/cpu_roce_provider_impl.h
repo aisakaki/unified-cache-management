@@ -25,6 +25,7 @@ struct CpuRoceProviderImpl {
         SourceEndpoint source;
         std::shared_ptr<cpu_roce::Device> device;
         std::unique_ptr<cpu_roce::Region> replies;
+        std::unique_ptr<cpu_roce::Region> send;
     };
     struct Registration {
         RegisteredMemory record;
@@ -40,6 +41,11 @@ struct CpuRoceProviderImpl {
         static_assert(cpu_roce::kSqDepth <= 256);
         std::vector<std::shared_ptr<Registration>> pinned;
     };
+    struct GroupFence {
+        // One sender reference until every chain has been posted, then one per
+        // unretired SQ prefix. Only the owning CQ poller publishes head.
+        std::atomic<unsigned> pending{1};
+    };
     struct Path {
         enum class State { Active, Faulted, Requested, Draining, Drained, Closing, Closed };
         std::unique_ptr<cpu_roce::Queue> queue;
@@ -52,6 +58,8 @@ struct CpuRoceProviderImpl {
         // Local wr_id -> physical response index + 1. Zero denotes an already
         // answered or unused SQ entry. A reply can precede its local completion.
         std::array<std::size_t, cpu_roce::kSqDepth> sq{};
+        // Independent of sq: a business reply can release its WR slot before the CQE.
+        std::array<GroupFence*, cpu_roce::kSqDepth> fences{};
         std::bitset<cpu_roce::kSqDepth> errors;
         std::shared_ptr<std::atomic<bool>> drained{std::make_shared<std::atomic<bool>>(false)};
     };
@@ -95,6 +103,8 @@ struct CpuRoceProviderImpl {
     std::unique_ptr<MemoryBackend> memoryBackend;
     std::vector<Port> ports;
     std::unique_ptr<Response[]> responses;
+    std::unique_ptr<GroupFence[]> fences;
+    std::vector<GroupId> submitted;
     ConnectionOptions options;
     IoLimits limits;
     BufferLayout layout;
@@ -122,7 +132,9 @@ struct CpuRoceProviderImpl {
     void SenderLooper(std::size_t sender);
     void CQELooper(WorkerId);
     void Send(const SealedGroup&, Sender&, bool invalid) noexcept;
-    void Submit(const Chain&, WRGroupId, const SlotId*, cpu_roce::Packet*) noexcept;
+    void Submit(const Chain&, WRGroupId, const SlotId*, cpu_roce::Packet*, GroupFence*) noexcept;
+    void Retire(Path&, std::uint64_t sequence) noexcept;
+    bool Reclaim(WorkerId) noexcept;
     void Finish(Path&, std::size_t, WriteRsp&, bool received) noexcept;
     void ReportFault(Path&) noexcept;
     void FinishDrain(Path&) noexcept;

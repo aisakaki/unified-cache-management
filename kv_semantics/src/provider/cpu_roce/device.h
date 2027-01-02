@@ -17,11 +17,15 @@ inline constexpr std::size_t kMaxReply = sizeof(WriteRsp);
 // Zero is a valid verbs event (CQ error). Local faults may have no device event.
 inline constexpr std::uint32_t kNoDeviceEvent = UINT32_MAX;
 
+struct Region;
 struct Packet {
     std::uint64_t sequence{};
     std::size_t size{};
     bool signaled{};
-    const std::byte* bytes{};  // Borrowed from the sealed slot only for Post().
+    const std::byte* bytes{};
+    // A registered source stays pinned in the original ring until local retirement.
+    // Without a source MR, Post must inline or stage the bytes before returning.
+    const Region* source{};
 };
 struct Completion {
     enum class Type { Sent, Error, Flush, Drained };
@@ -51,12 +55,14 @@ struct Region {
     virtual ~Region() = default;
     virtual bool Deregister() noexcept { return true; }
     std::uint32_t rkey{};
+    std::uint32_t lkey{};
 };
 
 struct Device {
     virtual ~Device() = default;
     virtual void Describe(roce::QpInfo& local) const noexcept = 0;
-    virtual Status Register(const MemoryRegion&, std::unique_ptr<Region>&) = 0;
+    virtual Status Register(const MemoryRegion&, std::unique_ptr<Region>&,
+                            bool localOnly = false) = 0;
     virtual Status CreateQueue(std::unique_ptr<Queue>&) = 0;
     // Called after closing the port's queues. Failed deregistration is retryable.
     virtual bool ReleaseSendBuffers() noexcept { return true; }

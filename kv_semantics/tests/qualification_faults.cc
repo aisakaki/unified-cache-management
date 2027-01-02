@@ -46,7 +46,7 @@ struct Session {
             {"io.send.timeout.ms",      "4000"                  },
             // Fault tests assert the legacy periodic CQ window. Keep that
             // policy explicit now that GroupFence is the production default.
-            {"io.send.mode",            "staging_buffer"         }
+            {"io.send.mode",            "staging_buffer"        }
         };
         config.defaultWaitTimeoutMs = 8000;
         auto& node = config.transportConfigs.emplace_back();

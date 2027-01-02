@@ -50,20 +50,22 @@ CacheKey MakeKey(unsigned index)
     return CacheKey::FromBytes(key);
 }
 
-void RoundTrip()
+void RoundTrip(bool staging)
 {
     // A queue depth of eight commands still allows a single command with 16 IOs.
     CpuRoceAppliance peer(8);
     auto sdk = kv::CreateKvClient();
     auto config = CpuRoceConfig(peer);
+    if (!staging) { config.attrs.erase("io.send.mode"); }
+    const auto providerRegions = staging ? 1U : 2U;
     config.attrs.erase("provider.type");
     config.transportConfigs.front().providerType = kv::TransProviderType::CPU_ROCE;
     REQUIRE(sdk->Init(config).ok());
     Until([&] { return peer.handshakes == 1; });
-    REQUIRE(peer.liveRegions == 1 && peer.liveQueues == 1);
+    REQUIRE(peer.liveRegions == providerRegions && peer.liveQueues == 1);
     std::array<std::uint64_t, 40> data{};
     auto mr = Register(*sdk, data.data(), sizeof(data));
-    REQUIRE(peer.liveRegions == 2);
+    REQUIRE(peer.liveRegions == providerRegions + 1);
     std::vector<kv::KVBuffer> stores;
     std::vector<CacheKey> keys;
     for (unsigned i = 0; i < 19; ++i) {
@@ -119,12 +121,13 @@ void RoundTrip()
     REQUIRE(sdk->QueryAsync("demo", {keys[0], keys[1], keys[2]}, id).ok());
     REQUIRE(Wait(*sdk, id).queryResult->exists == std::vector<std::uint8_t>({0, 0, 1}));
     REQUIRE(sdk->UnregisterRegions({mr}).ok());
-    REQUIRE(peer.liveRegions == 1);
+    REQUIRE(peer.liveRegions == providerRegions);
     const auto sent = peer.commands.load();
     REQUIRE(sdk->StoreAsync("demo", {stores[0]}, id).ok());
     REQUIRE(Wait(*sdk, id, StatusCode::PARTIAL_FAILED).entryStatus[0].code ==
             StatusCode::BUFFER_NOT_REGISTERED);
     REQUIRE(peer.commands == sent && peer.replies == sent);
+    REQUIRE(peer.directSends == (staging ? 0 : sent));
     REQUIRE(sdk->Shutdown().ok());
     REQUIRE(!peer.liveQueues && !peer.liveRegions);
 }
@@ -339,7 +342,7 @@ void GroupFenceSignal()
     REQUIRE(sdk->QueryAsync("demo", std::vector<CacheKey>(64, MakeKey(1)), id).ok());
     REQUIRE(Wait(*sdk, id).queryResult->matchedKeyCount == 0);
     Until([&] { return peer.sentCompletions == 1; });
-    REQUIRE(peer.commands == 64 && peer.sentCompletions == 1);
+    REQUIRE(peer.commands == 64 && peer.sentCompletions == 1 && peer.directSends == 64);
     REQUIRE(sdk->Shutdown().ok());
 }
 
@@ -429,12 +432,13 @@ void Recovery()
     REQUIRE(!peer.liveQueues && !peer.liveRegions);
 }
 
-void ConcurrentRings()
+void ConcurrentRings(bool staging)
 {
     CpuRoceAppliance peer;
     auto sdk = kv::CreateKvClient();
     auto config = CpuRoceConfig(peer);
     config.attrs["qp.num"] = "2";
+    if (!staging) { config.attrs.erase("io.send.mode"); }
     config.attrs["qp.max.inflight.io"] = "3";
     config.attrs["io.send.core.num"] = "2";
     config.attrs["io.response.core.num"] = "2";
@@ -509,7 +513,8 @@ void NegotiateAndProbe()
 
 int main()
 {
-    RoundTrip();
+    RoundTrip(false);
+    RoundTrip(true);
     RegistrationLifetime();
     SelectProviderOnRestart();
     ShutdownRetry();
@@ -520,6 +525,7 @@ int main()
     GroupFenceSignal();
     RejectedSignal();
     Recovery();
-    ConcurrentRings();
+    ConcurrentRings(false);
+    ConcurrentRings(true);
     NegotiateAndProbe();
 }

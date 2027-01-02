@@ -149,9 +149,24 @@ Status CpuRoceProviderImpl::Start(const IoLimits& io, const ConnectionOptions& c
             return Status::Error(StatusCode::IO_ERROR, "unusable RoCE response registration");
         }
         ports.push_back(std::move(port));
+        if (io.sendMode == SendMode::GroupFence) {
+            auto& pd = ports.back();
+            MemoryRegion sourceRing{};
+            sourceRing.addr = reinterpret_cast<std::uintptr_t>(layout.mirrorAddr.hostAddr);
+            sourceRing.size = layout.groupCount * SGEGroup::Bytes(layout.sgesPerGroup);
+            status = pd.device->Register(sourceRing, pd.send, true);
+            if (!status.ok()) { return status; }
+            if (!pd.send) { return {StatusCode::IO_ERROR, {}}; }
+        }
     }
     responses = std::make_unique<Response[]>(layout.wrGroupCount * layout.sgesPerGroup);
     const auto count = layout.rings.size();
+    if (io.sendMode == SendMode::GroupFence) {
+        fences = std::make_unique<GroupFence[]>(layout.groupCount);
+        for (const auto& ring : layout.rings) {
+            submitted.push_back(hostwire::Position(ring.host->head));
+        }
+    }
     workers.resize(count);
     for (WorkerId w = 0; w < count; ++w) { workerToSender.push_back(w / io.workersPerCore); }
     // Each descriptor holds an actual ring entry until the sender advances head.
@@ -202,9 +217,13 @@ bool CpuRoceProviderImpl::Stop() noexcept
     }
     if (!closed) { return false; }
     responses.reset();
+    fences.reset();
+    submitted.clear();
     if (memoryBackend && !memoryBackend->Shutdown().ok()) { return false; }
     for (auto& port : ports) {
         if (!port.device->ReleaseSendBuffers()) { return false; }
+        if (port.send && !port.send->Deregister()) { return false; }
+        port.send.reset();
         if (port.replies && !port.replies->Deregister()) { return false; }
         port.replies.reset();
     }
