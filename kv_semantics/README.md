@@ -71,7 +71,7 @@ Relative `view.config_path` values resolve from the working directory. When adap
 | `transport.device_id` | -1 | Logical device ID for accelerator memory. The default uses the current context. |
 | `io.send.core.num`, `io.prepare.cores.per.send.core`, `io.response.core.num` | 1, 2, 1 | Send threads, workers per sender and response threads. |
 | `batch.io.num`, `sge.group.capacity` | 16, 1024 | Entries per command and slots per group. Group capacity ranges from 32 to 1024. |
-| `io.send.mode` | `group_fence` | Send completion policy. `group_fence` signals the last WQE for each QP in a group. `staging_buffer` keeps the periodic 128-WQE signal cadence. |
+| `io.send.mode` | `group_fence` | `group_fence` references the original send ring. `staging_buffer` uses separate storage and periodic completions. |
 | `max.inflight.wqe`, `max.inflight.node` | 8192, 32 | Shared command and node credits. Use -1 for unlimited nodes. |
 | `qp.num`, `qp.max.inflight.io` | 8, 256 | Data QPs and per-QP entry credits. M900 can use a separate AdminQP with `admin.qp=1`. |
 | `keepalive.timeout.s`, `keepalive.interval.ms` | 5, 100 | Timeout and probe interval. The timeout must exceed the interval to enable probes. |
@@ -143,6 +143,17 @@ per QP and sets `rflag`. The peer uses RDMA WRITE for responses. Local CQEs recl
 resources. The response loop settles commands and returns credits. An explicit busy rejection
 can return the original slices to the same worker. A timeout alone never authorizes replaying a write.
 
+In `group_fence` mode the CPU registers the Host send ring in each protection domain.
+Each SEND references the original slot, including small commands. The sender signals the last
+posted WQE on each QP in a group. A full SQ window can require an intermediate signal.
+The CQ poller advances head in ring order only after every participating QP has retired its
+portion. A remote response alone cannot release a send slot. If a partial post drops the
+signaled tail, the accepted prefix remains pinned until completion or a confirmed drain.
+
+In `staging_buffer` mode the CPU inlines small commands or copies them to registered send
+storage. The original group can be reused after posting. A signal normally covers up to
+128 WQEs on the same QP, including sends from earlier groups.
+
 For physical deployment, verify device and GID selection, negotiated limits, memory registration,
 DMA visibility, QP drain and reconnection with the target peer. Software RoCE exercises a software
 device and a test appliance. For the optional store plugin see [Mooncake deployment](docs/en/guide/mooncake-deployment.md).
@@ -183,8 +194,13 @@ into a second page under the query epoch and copies it back to the host for comp
 It deletes the key and checks for a miss. Success prints `AIV round trip OK`. Keep HBM and
 the ACL context alive through client shutdown, including after a wait timeout.
 
-The AIV sender polls the send CQ only when an insertion encounters a full 128-entry SQ
-window. A short round trip therefore does not exercise CQ wraparound or fault recovery.
+Both modes copy each sealed group from Host to HBM once. In `group_fence` mode the AIV
+points the WQEs at the original HBM slots. It polls the participating QPs until all tail
+CQEs arrive, then returns the group. An idle kernel can resume that work on the next launch.
+In `staging_buffer` mode the AIV copies each command into a registered per-QP HBM window
+(128 × 4160 bytes per QP). It can return the original group after ringing the doorbells.
+The sender polls a full window before overwriting any outstanding staged payload.
+A short round trip does not exercise CQ wraparound or fault recovery.
 The offline HCCP path cannot explicitly transition a QP to ERR. It never substitutes RESET
 for ERR. If the peer stops replying and no error or flush CQE is observed, outstanding
 commands can keep shutdown waiting. Validate fault handling separately on the target system.

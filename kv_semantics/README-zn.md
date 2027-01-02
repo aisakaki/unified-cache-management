@@ -60,7 +60,7 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 | `transport.device_id` | -1 | 加速器内存使用的逻辑设备号。默认沿用当前上下文。 |
 | `io.send.core.num`、`io.prepare.cores.per.send.core`、`io.response.core.num` | 1、2、1 | 发送线程数、每个发送线程的 Worker 数和响应扫描线程数。 |
 | `batch.io.num`、`sge.group.capacity` | 16、1024 | 每条命令的 IO 上限和每组槽位数。组容量可取 32 至 1024。 |
-| `io.send.mode` | `group_fence` | 发送完成策略。`group_fence` 为每组中每个 QP 的最后一个 WQE 发送 CQE，`staging_buffer` 保留每 128 个 WQE 的周期性信号。 |
+| `io.send.mode` | `group_fence` | `group_fence` 直接引用原发送环。`staging_buffer` 使用独立发送缓冲区和周期性完成信号。 |
 | `max.inflight.wqe`、`max.inflight.node` | 8192、32 | 实例共享的命令和节点额度。节点数设为 -1 表示不限。 |
 | `qp.num`、`qp.max.inflight.io` | 8、256 | 数据 QP 数量和每个 QP 的 IO 额度。M900 可通过 `admin.qp=1` 启用独立的 AdminQP。 |
 | `keepalive.timeout.s`、`keepalive.interval.ms` | 5、100 | 心跳超时和探测间隔。超时大于间隔时启用。 |
@@ -124,6 +124,14 @@ cmake --build build/roce --parallel 8
 本地 CQE 用于回收发送资源，响应线程结算命令并归还额度。收到明确的忙响应后可将原切片交回原 Worker。
 仅凭超时不会自动重放写入请求。
 
+`group_fence` 模式下，CPU 在每个保护域注册 Host 发送环。所有 SEND 都直接引用原槽，包括小命令。
+每组中每个实际参与发送的 QP 在最后一条 WQE 上请求完成通知。SQ 窗口满时可能需要中间完成通知。
+只有各 QP 对应的发送均已完成，CQ 轮询线程才会按环顺序推进 head。仅收到盘端响应不能释放发送槽。
+如果部分提交使带完成信号的尾项未能入队，已提交的前缀须等到发送完成或确认排空后才能释放。
+
+`staging_buffer` 模式下，CPU 将小命令内联或复制到已注册的发送缓冲区，提交后即可归还原组。
+同一 QP 上的一次完成信号通常覆盖最多 128 条 WQE，可以跨组累计。
+
 真实部署需在目标环境核验网卡与 GID 选择、能力协商、内存注册、DMA 可见性、QP 排空和重连。
 Soft-RoCE 使用软件设备和模拟盘框。可选存储插件见 [Mooncake 部署指南](docs/zh/guide/mooncake-deployment-zn.md)。
 
@@ -159,6 +167,10 @@ cp examples/aiv_roce.cfg build/aiv/peer.cfg
 查询该键，使用查询返回的视图版本读到另一页，再拷回主机比对。最后删除测试键，确认查询未命中。
 成功时输出 `AIV round trip OK`。在客户端完成退出前，需保留 HBM 和 ACL 上下文，等待超时后也一样。
 
-AIV 发送算子只在尝试插入时发现 128 个槽位的 SQ 窗口已满才轮询发送 CQ。一次短读写无法覆盖 CQ 回绕或故障恢复。
+两种模式都保留每组一次的 Host 到 HBM 拷贝。`group_fence` 模式下，AIV 将原 HBM 槽的地址写入 WQE，
+轮询实际参与的 QP，收齐各自的组尾 CQE 后才归还该组。算子空闲退出后，下次启动会继续轮询。
+`staging_buffer` 模式下，AIV 将每条命令复制到各 QP 独立注册的 HBM 窗口，每个 QP 占用 128 × 4160 字节。
+敲完门铃即可归还原组。窗口满时须先轮询 CQ，确保不会覆盖仍在使用的临时槽。
+一次短读写无法覆盖 CQ 回绕或故障恢复。
 当前离线 HCCP 路径无法主动将 QP 置为 ERR，也不会用 RESET 替代。若盘端停止回包且未观测到错误或 Flush CQE，
 未结算的命令可能使退出持续等待。故障处理需在目标设备上单独验证。
