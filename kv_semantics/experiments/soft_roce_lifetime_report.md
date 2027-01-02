@@ -1,4 +1,4 @@
-# Soft-RoCE direct-buffer and staging benchmark
+# Soft-RoCE GroupFence and StagingBuffer benchmark
 
 ## Environment
 
@@ -24,11 +24,11 @@ The benchmark uses one real RC QP and a real send CQ and receive CQ. The client
 posts 4160-byte SEND WQEs and the server continuously polls receive CQEs and
 reposts receive buffers.
 
-* `direct` references one registered source payload per WQE. Only the final WQE
+* `GroupFence` references one registered source payload per WQE. Only the final WQE
   of each group has `IBV_SEND_SIGNALED`. The group source buffer is reused after
   that real send CQE is observed.
-* `staging` copies each source payload into a registered 128-slot staging ring.
-  Every 128th WQE is signaled and the staging segment is reused after that real
+* `StagingBuffer` copies each source payload into a registered 128-slot StagingBuffer ring.
+  Every 128th WQE is signaled and the StagingBuffer segment is reused after that real
   send CQE is observed.
 
 The low profile uses 128 groups with 128 WQEs per group. The high profile uses
@@ -43,15 +43,15 @@ per-WQE value is more stable on this host.
 
 | Pressure | Mode | WQEs | Throughput (MWQE/s) | p50 group latency (us) | p99 group latency (us) | Send CQEs | CPU ns/WQE | Copied bytes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Low | Direct | 16,384 | 0.1942 | 642.1 | 881.0 | 128 | 5,617.2 | 0 |
-| Low | Staging | 16,384 | 0.1936 | 647.1 | 868.2 | 128 | 5,611.9 | 68.16 MiB |
-| High | Direct | 65,536 | 0.1934 | 5,233.8 | 5,988.1 | 64 | 5,636.8 | 0 |
-| High | Staging | 65,536 | 0.1891 | 5,367.3 | 6,194.0 | 512 | 5,761.6 | 260.35 MiB |
+| Low | GroupFence | 16,384 | 0.1942 | 642.1 | 881.0 | 128 | 5,617.2 | 0 |
+| Low | StagingBuffer | 16,384 | 0.1936 | 647.1 | 868.2 | 128 | 5,611.9 | 68.16 MiB |
+| High | GroupFence | 65,536 | 0.1934 | 5,233.8 | 5,988.1 | 64 | 5,636.8 | 0 |
+| High | StagingBuffer | 65,536 | 0.1891 | 5,367.3 | 6,194.0 | 512 | 5,761.6 | 260.35 MiB |
 
-In the high profile, direct throughput was 1.023 times staging throughput. The
-staging p50 and p99 group latency were 1.026 and 1.034 times direct. Staging
+In the high profile, GroupFence throughput was 1.023 times StagingBuffer throughput. The
+StagingBuffer p50 and p99 group latency were 1.026 and 1.034 times GroupFence. StagingBuffer
 used eight times as many send CQEs because each 1024-WQE group contains eight
-128-WQE signaling periods, while direct uses one tail CQE for the group.
+128-WQE signaling periods, while GroupFence uses one tail CQE for the group.
 
 The low profile deliberately uses a 128-WQE group, so both modes produce one
 send CQE per group. Its near-equal result shows that when CQE cadence is the

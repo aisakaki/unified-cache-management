@@ -8,7 +8,7 @@ and 32. Each QP gets an equal contiguous slice of every group. The benchmark
 uses the custom WSL2 kernel with `rxe0`, real `ibv_post_send`, and real send and
 receive CQ polling.
 
-`direct` signals only the final WQE of each group on every QP. `staging` copies
+`GroupFence` signals only the final WQE of each group on every QP. `StagingBuffer` copies
 each payload into a per-QP 128-slot ring and signals every local 128-WQE period.
 Each result is the mean of three runs.
 
@@ -16,30 +16,30 @@ Each result is the mean of three runs.
 
 | QPs | Mode | Throughput (MWQE/s) | p50 group latency (us) | p99 group latency (us) | Send CQEs | CPU ns/WQE |
 |---:|---|---:|---:|---:|---:|---:|
-| 8 | Direct | 0.1709 | 23,842.4 | 26,079.5 | 512 | 5,847.8 |
-| 8 | Staging | 0.1624 | 25,163.0 | 26,245.5 | 2,048 | 6,153.1 |
-| 16 | Direct | 0.1703 | 23,934.0 | 25,668.3 | 1,024 | 5,862.6 |
-| 16 | Staging | 0.1585 | 25,843.6 | 27,238.9 | 2,048 | 6,303.8 |
-| 32 | Direct | 0.1683 | 24,121.0 | 27,142.6 | 2,048 | 5,932.2 |
-| 32 | Staging | 0.1625 | 25,084.1 | 28,212.2 | 2,048 | 6,337.9 |
+| 8 | GroupFence | 0.1709 | 23,842.4 | 26,079.5 | 512 | 5,847.8 |
+| 8 | StagingBuffer | 0.1624 | 25,163.0 | 26,245.5 | 2,048 | 6,153.1 |
+| 16 | GroupFence | 0.1703 | 23,934.0 | 25,668.3 | 1,024 | 5,862.6 |
+| 16 | StagingBuffer | 0.1585 | 25,843.6 | 27,238.9 | 2,048 | 6,303.8 |
+| 32 | GroupFence | 0.1683 | 24,121.0 | 27,142.6 | 2,048 | 5,932.2 |
+| 32 | StagingBuffer | 0.1625 | 25,084.1 | 28,212.2 | 2,048 | 6,337.9 |
 
 ## Trend
 
-| QPs | Staging/Direct CQE ratio | Direct/Staging throughput ratio | Staging/Direct p50 ratio | Staging/Direct CPU ns/WQE ratio |
+| QPs | StagingBuffer/GroupFence CQE ratio | GroupFence/StagingBuffer throughput ratio | StagingBuffer/GroupFence p50 ratio | StagingBuffer/GroupFence CPU ns/WQE ratio |
 |---:|---:|---:|---:|---:|
 | 8 | 4.0 | 1.052 | 1.055 | 1.052 |
 | 16 | 2.0 | 1.075 | 1.080 | 1.075 |
 | 32 | 1.0 | 1.036 | 1.040 | 1.068 |
 
 The CQE trend is deterministic for this workload. Each QP handles 512 local
-WQEs per group at 8 QPs, 256 at 16 QPs, and 128 at 32 QPs. Staging therefore
-needs four, two, and one signal periods respectively, while Direct always uses
+WQEs per group at 8 QPs, 256 at 16 QPs, and 128 at 32 QPs. StagingBuffer therefore
+needs four, two, and one signal periods respectively, while GroupFence always uses
 one group-tail CQE per QP.
 
-Direct throughput stays close to 0.17 MWQE/s as QPs increase. Staging is about
+GroupFence throughput stays close to 0.17 MWQE/s as QPs increase. StagingBuffer is about
 5.2% slower at 8 QPs and 7.5% slower at 16 QPs, where its extra signal periods
 are visible. At 32 QPs both modes have the same CQE count, and the throughput
-gap narrows to 3.6%. Staging retains the payload-copy cost, which keeps its CPU
+gap narrows to 3.6%. StagingBuffer retains the payload-copy cost, which keeps its CPU
 cost higher even when CQE counts match.
 
 ## Reproduction

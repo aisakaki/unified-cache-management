@@ -24,8 +24,8 @@ run_case() {
 }
 
 for repeat in 1 2 3; do
-    run_case direct 128 128 "$repeat" "$((18530 + repeat * 10))"
-    run_case staging 128 128 "$repeat" "$((18531 + repeat * 10))"
-    run_case direct 64 1024 "$repeat" "$((18532 + repeat * 10))"
-    run_case staging 64 1024 "$repeat" "$((18533 + repeat * 10))"
+    run_case GroupFence 128 128 "$repeat" "$((18530 + repeat * 10))"
+    run_case StagingBuffer 128 128 "$repeat" "$((18531 + repeat * 10))"
+    run_case GroupFence 64 1024 "$repeat" "$((18532 + repeat * 10))"
+    run_case StagingBuffer 64 1024 "$repeat" "$((18533 + repeat * 10))"
 done

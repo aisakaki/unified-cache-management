@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// A real verbs benchmark for the direct-buffer and staging lifetime rules.
+// A real verbs benchmark for the GroupFence and StagingBuffer lifetime rules.
 // It intentionally uses one RC QP so the CQE and buffer ownership effects can
 // be isolated from multi-QP scheduling. Run one server and one client locally.
 
@@ -33,7 +33,7 @@ constexpr std::size_t kStageDepth = 128;
 constexpr int kDefaultPort = 18520;
 constexpr int kDefaultRxDepth = 512;
 
-enum class Mode { Direct, Staging };
+enum class Mode { GroupFence, StagingBuffer };
 
 struct Options {
     bool server = false;
@@ -43,7 +43,7 @@ struct Options {
     std::size_t groups = 128;
     std::size_t wqesPerGroup = 1024;
     std::size_t rxDepth = kDefaultRxDepth;
-    Mode mode = Mode::Direct;
+    Mode mode = Mode::GroupFence;
 };
 
 struct WireDest {
@@ -373,7 +373,7 @@ void RunServer(Resources& resources, const Options& options, int controlSocket)
     }
     const std::uint64_t wallNs = ClockNs(CLOCK_MONOTONIC) - wallStart;
     const std::uint64_t cpuNs = ClockNs(CLOCK_PROCESS_CPUTIME_ID) - cpuStart;
-    std::cout << "server mode=" << (options.mode == Mode::Direct ? "direct" : "staging")
+    std::cout << "server mode=" << (options.mode == Mode::GroupFence ? "GroupFence" : "StagingBuffer")
               << " received=" << completed << " elapsed_ms=" << wallNs / 1e6
               << " cpu_percent=" << 100.0 * static_cast<double>(cpuNs) /
                      static_cast<double>(wallNs)
@@ -386,7 +386,7 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
 {
     const std::size_t sourceBytes = options.wqesPerGroup * kPayloadBytes;
     Memory source = RegisterMemory(resources, sourceBytes);
-    Memory staging = RegisterMemory(resources, kStageDepth * kPayloadBytes);
+    Memory stagingBuffer = RegisterMemory(resources, kStageDepth * kPayloadBytes);
     std::fill(source.bytes.begin(), source.bytes.end(), 0x5a);
     const std::size_t batches = (options.wqesPerGroup + kSignalPeriod - 1) / kSignalPeriod;
     std::uint64_t cqeCount = 0;
@@ -407,13 +407,13 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
                 std::uintptr_t address = reinterpret_cast<std::uintptr_t>(
                     source.bytes.data() + local * kPayloadBytes);
                 std::uint32_t lkey = source.mr->lkey;
-                if (options.mode == Mode::Staging) {
+                if (options.mode == Mode::StagingBuffer) {
                     const std::size_t stageSlot = local % kStageDepth;
-                    std::memcpy(staging.bytes.data() + stageSlot * kPayloadBytes,
+                    std::memcpy(stagingBuffer.bytes.data() + stageSlot * kPayloadBytes,
                                 source.bytes.data() + local * kPayloadBytes, kPayloadBytes);
                     address = reinterpret_cast<std::uintptr_t>(
-                        staging.bytes.data() + stageSlot * kPayloadBytes);
-                    lkey = staging.mr->lkey;
+                        stagingBuffer.bytes.data() + stageSlot * kPayloadBytes);
+                    lkey = stagingBuffer.mr->lkey;
                 }
                 sges[index].addr = address;
                 sges[index].length = kPayloadBytes;
@@ -422,7 +422,7 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
                 wrs[index].sg_list = &sges[index];
                 wrs[index].num_sge = 1;
                 wrs[index].opcode = IBV_WR_SEND;
-                const bool signal = options.mode == Mode::Staging || batch + 1 == batches;
+                const bool signal = options.mode == Mode::StagingBuffer || batch + 1 == batches;
                 wrs[index].send_flags = (signal && index + 1 == count) ? IBV_SEND_SIGNALED : 0;
                 wrs[index].next = index + 1 == count ? nullptr : &wrs[index + 1];
             }
@@ -430,11 +430,11 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
             if (ibv_post_send(resources.qp, &wrs[0], &bad) != 0) {
                 Fail("ibv_post_send");
             }
-            if (options.mode == Mode::Staging) {
+            if (options.mode == Mode::StagingBuffer) {
                 PollSend(resources, 1, cqeCount);
             }
         }
-        if (options.mode == Mode::Direct) {
+        if (options.mode == Mode::GroupFence) {
             PollSend(resources, 1, cqeCount);
         }
         latencies.push_back(ClockNs(CLOCK_MONOTONIC) - groupStart);
@@ -443,8 +443,8 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
     const std::uint64_t cpuNs = ClockNs(CLOCK_PROCESS_CPUTIME_ID) - cpuStart;
     const auto latency = SummarizeLatency(latencies);
     const std::size_t totalWqes = options.groups * options.wqesPerGroup;
-    const std::uint64_t copiedBytes = options.mode == Mode::Staging ? totalWqes * kPayloadBytes : 0;
-    std::cout << "client mode=" << (options.mode == Mode::Direct ? "direct" : "staging")
+    const std::uint64_t copiedBytes = options.mode == Mode::StagingBuffer ? totalWqes * kPayloadBytes : 0;
+    std::cout << "client mode=" << (options.mode == Mode::GroupFence ? "GroupFence" : "StagingBuffer")
               << " groups=" << options.groups << " wqes=" << totalWqes
               << " elapsed_ms=" << wallNs / 1e6
               << " throughput_mwqe_s=" << (static_cast<double>(totalWqes) /
@@ -457,7 +457,7 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
                      static_cast<double>(totalWqes)
               << " copied_bytes=" << copiedBytes << "\n";
     close(controlSocket);
-    if (ibv_dereg_mr(staging.mr) != 0 || ibv_dereg_mr(source.mr) != 0) {
+    if (ibv_dereg_mr(stagingBuffer.mr) != 0 || ibv_dereg_mr(source.mr) != 0) {
         Fail("ibv_dereg_mr send");
     }
 }
@@ -490,9 +490,9 @@ Options Parse(int argc, char** argv)
         else if (arg == "--rx-depth") { options.rxDepth = std::stoull(value("--rx-depth")); }
         else if (arg == "--mode") {
             const auto mode = value("--mode");
-            if (mode == "direct") { options.mode = Mode::Direct; }
-            else if (mode == "staging") { options.mode = Mode::Staging; }
-            else { Fail("mode must be direct or staging"); }
+            if (mode == "GroupFence") { options.mode = Mode::GroupFence; }
+            else if (mode == "StagingBuffer") { options.mode = Mode::StagingBuffer; }
+            else { Fail("mode must be GroupFence or StagingBuffer"); }
         } else {
             Fail("unknown argument: " + arg);
         }

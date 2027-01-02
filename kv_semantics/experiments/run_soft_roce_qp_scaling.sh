@@ -26,10 +26,10 @@ run_case() {
 }
 
 for repeat in 1 2 3; do
-    run_case direct 8 "$repeat" "$((18710 + repeat * 10))"
-    run_case staging 8 "$repeat" "$((18711 + repeat * 10))"
-    run_case direct 16 "$repeat" "$((18712 + repeat * 10))"
-    run_case staging 16 "$repeat" "$((18713 + repeat * 10))"
-    run_case direct 32 "$repeat" "$((18714 + repeat * 10))"
-    run_case staging 32 "$repeat" "$((18715 + repeat * 10))"
+    run_case GroupFence 8 "$repeat" "$((18710 + repeat * 10))"
+    run_case StagingBuffer 8 "$repeat" "$((18711 + repeat * 10))"
+    run_case GroupFence 16 "$repeat" "$((18712 + repeat * 10))"
+    run_case StagingBuffer 16 "$repeat" "$((18713 + repeat * 10))"
+    run_case GroupFence 32 "$repeat" "$((18714 + repeat * 10))"
+    run_case StagingBuffer 32 "$repeat" "$((18715 + repeat * 10))"
 done

@@ -1,1 +1,0 @@
-client mode=staging groups=64 wqes=65536 elapsed_ms=344.485 throughput_mwqe_s=0.190243 p50_group_us=5341.61 p99_group_us=5986.78 cqe_count=512 cpu_percent=109.092 cpu_ns_per_wqe=5734.31 copied_bytes=272629760

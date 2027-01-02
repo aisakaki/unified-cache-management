@@ -26,6 +26,6 @@ run_case() {
 }
 
 for repeat in 1 2 3; do
-    run_case direct "$repeat" "$((18810 + repeat * 2))"
-    run_case staging "$repeat" "$((18811 + repeat * 2))"
+    run_case GroupFence "$repeat" "$((18810 + repeat * 2))"
+    run_case StagingBuffer "$repeat" "$((18811 + repeat * 2))"
 done
