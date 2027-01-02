@@ -388,29 +388,36 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
     Memory source = RegisterMemory(resources, sourceBytes);
     Memory stagingBuffer = RegisterMemory(resources, kStageDepth * kPayloadBytes);
     std::fill(source.bytes.begin(), source.bytes.end(), 0x5a);
-    const std::size_t batches = (options.wqesPerGroup + kSignalPeriod - 1) / kSignalPeriod;
     std::uint64_t cqeCount = 0;
     std::vector<std::uint64_t> latencies;
     latencies.reserve(options.groups);
     const std::uint64_t cpuStart = ClockNs(CLOCK_PROCESS_CPUTIME_ID);
     const std::uint64_t wallStart = ClockNs(CLOCK_MONOTONIC);
     std::uint64_t sequence = 0;
+    // StagingBuffer ownership is a rolling per-QP ring. A group boundary does
+    // not force a CQE. Only the 128-WQE fence or the final tail retires slots.
+    std::size_t qpProgress = 0;
     for (std::size_t group = 0; group < options.groups; ++group) {
         const std::uint64_t groupStart = ClockNs(CLOCK_MONOTONIC);
-        for (std::size_t batch = 0; batch < batches; ++batch) {
-            const std::size_t begin = batch * kSignalPeriod;
-            const std::size_t count = std::min(kSignalPeriod, options.wqesPerGroup - begin);
+        std::size_t local = 0;
+        while (local < options.wqesPerGroup) {
+            const std::size_t periodOffset = qpProgress % kSignalPeriod;
+            const std::size_t periodRemaining = kSignalPeriod - periodOffset;
+            const std::size_t count = std::min(
+                options.wqesPerGroup - local,
+                options.mode == Mode::StagingBuffer ? periodRemaining : kSignalPeriod);
             std::vector<ibv_sge> sges(count);
             std::vector<ibv_send_wr> wrs(count);
+            bool signaled = false;
             for (std::size_t index = 0; index < count; ++index) {
-                const std::size_t local = begin + index;
+                const std::size_t current = local + index;
                 std::uintptr_t address = reinterpret_cast<std::uintptr_t>(
-                    source.bytes.data() + local * kPayloadBytes);
+                    source.bytes.data() + current * kPayloadBytes);
                 std::uint32_t lkey = source.mr->lkey;
                 if (options.mode == Mode::StagingBuffer) {
-                    const std::size_t stageSlot = local % kStageDepth;
+                    const std::size_t stageSlot = qpProgress % kStageDepth;
                     std::memcpy(stagingBuffer.bytes.data() + stageSlot * kPayloadBytes,
-                                source.bytes.data() + local * kPayloadBytes, kPayloadBytes);
+                                source.bytes.data() + current * kPayloadBytes, kPayloadBytes);
                     address = reinterpret_cast<std::uintptr_t>(
                         stagingBuffer.bytes.data() + stageSlot * kPayloadBytes);
                     lkey = stagingBuffer.mr->lkey;
@@ -422,15 +429,22 @@ void RunClient(Resources& resources, const Options& options, int controlSocket)
                 wrs[index].sg_list = &sges[index];
                 wrs[index].num_sge = 1;
                 wrs[index].opcode = IBV_WR_SEND;
-                const bool signal = options.mode == Mode::StagingBuffer || batch + 1 == batches;
+                const bool groupTail = current + 1 == options.wqesPerGroup;
+                const bool finalTail = group + 1 == options.groups && groupTail;
+                const bool signal = options.mode == Mode::GroupFence
+                                         ? groupTail
+                                         : ((qpProgress + 1) % kSignalPeriod == 0 || finalTail);
                 wrs[index].send_flags = (signal && index + 1 == count) ? IBV_SEND_SIGNALED : 0;
+                signaled = signaled || (signal && index + 1 == count);
                 wrs[index].next = index + 1 == count ? nullptr : &wrs[index + 1];
+                ++qpProgress;
             }
             ibv_send_wr* bad = nullptr;
             if (ibv_post_send(resources.qp, &wrs[0], &bad) != 0) {
                 Fail("ibv_post_send");
             }
-            if (options.mode == Mode::StagingBuffer) {
+            local += count;
+            if (options.mode == Mode::StagingBuffer && signaled) {
                 PollSend(resources, 1, cqeCount);
             }
         }

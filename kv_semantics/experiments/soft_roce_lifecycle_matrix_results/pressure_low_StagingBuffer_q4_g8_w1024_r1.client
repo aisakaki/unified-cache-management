@@ -1,0 +1,1 @@
+client mode=StagingBuffer qps=4 groups=8 wqes=8192 elapsed_ms=44.7745 throughput_mwqe_s=0.182961 p50_group_us=5486.19 p99_group_us=6369.58 cqe_count=64 cpu_percent=109.053 cpu_ns_per_wqe=5960.45 copied_bytes=34078720
