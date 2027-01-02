@@ -138,6 +138,15 @@ void ReadIo(const Attrs& a, IoLimits& io)
     io.numaNode = Number<int>(a, "send.core.numa.node", -1, -1);
     io.ioSendTimeout = std::chrono::milliseconds(Number<unsigned>(a, "io.send.timeout.ms", 1000));
     io.busyDuration = std::chrono::seconds(Number<unsigned>(a, "busy.duration.s", 1, 0));
+    auto mode = kv::ToLower(Get(a, "io.send.mode", Get(a, "send.mode", "group_fence")));
+    std::replace(mode.begin(), mode.end(), '-', '_');
+    if (mode == "group_fence" || mode == "groupfence") {
+        io.sendMode = SendMode::GroupFence;
+    } else if (mode == "staging_buffer" || mode == "stagingbuffer") {
+        io.sendMode = SendMode::StagingBuffer;
+    } else {
+        throw std::invalid_argument("invalid io.send.mode: " + mode);
+    }
 }
 
 RouterType RoutingStrategy(std::string text, bool fullSpread)

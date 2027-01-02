@@ -165,6 +165,7 @@ static_assert(IoLimits{}.sendCores == 1 && IoLimits{}.workersPerCore == 2 &&
 static_assert(IoLimits{}.maxInflightNode == 32 && IoLimits{}.maxInflightWqe == 8192);
 static_assert(IoLimits{}.ioSendTimeout == std::chrono::milliseconds{1000});
 static_assert(IoLimits{}.batchIo == 16 && IoLimits{}.sgesPerGroup == kSlotsPerGroup);
+static_assert(IoLimits{}.sendMode == SendMode::GroupFence);
 static_assert(std::is_same_v<decltype(&ReadSgeGroupCapacity),
                              Status (*)(const kv::KvClientConfig&, IoLimits&)>);
 static_assert(std::is_same_v<decltype(&WorkerImpl::ShouldBlockForNode),

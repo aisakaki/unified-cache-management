@@ -9,6 +9,33 @@ namespace kvclient {
 using namespace aiv_roce;
 using namespace hostwire;
 
+namespace {
+
+void MarkGroupFence(const GroupView<SGEGroup>& image, SlotId count) noexcept
+{
+    for (SlotId i = 0; i < count; ++i) { image.slots[i].meta[kSignal] = std::byte{}; }
+    // Walk backwards so the first occurrence seen for a path is its final
+    // actual command in this group. Rejected and empty slots never carry a
+    // fence because the device will not post them to a QP.
+    for (SlotId i = count; i-- > 0;) {
+        const auto& slot = image.slots[i];
+        if (slot.meta[kEncoded] == kRejected || !SendBytes(slot)) { continue; }
+        const auto path = Path(slot.meta);
+        bool later = false;
+        for (SlotId j = static_cast<SlotId>(i + 1); j < count; ++j) {
+            const auto& next = image.slots[j];
+            if (next.meta[kEncoded] != kRejected && SendBytes(next) &&
+                Path(next.meta).connId == path.connId && Path(next.meta).qpId == path.qpId) {
+                later = true;
+                break;
+            }
+        }
+        if (!later) { image.slots[i].meta[kSignal] = std::byte{1}; }
+    }
+}
+
+}  // namespace
+
 StatusCode AivRoceProvider::AcquireCommandResources(PathId id, const SlotKey& slot,
                                                     const SubBatch& batch, CommandResources& keys)
 {
@@ -198,6 +225,9 @@ Status AivRoceProvider::AsyncSend(const SealedGroup& group, const MemAddr& mirro
                        mirror.deviceAddr == layout.mirrorAddr.deviceAddr &&
                        share.hostAddr == layout.shareAddr.hostAddr &&
                        share.deviceAddr == layout.shareAddr.deviceAddr;
+    if (s.sendMode == SendMode::GroupFence) {
+        MarkGroupFence(Sending(layout, group.Id()), group.SlotCount());
+    }
     if (!scope || !valid || stream.failed || !s.CopyGroupAsync(stream, group) ||
         !s.CopyTailAfterGroup(stream, group)) {
         // No tail was enqueued. Never advance a later device tail across a hole.

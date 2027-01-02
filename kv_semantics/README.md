@@ -71,6 +71,7 @@ Relative `view.config_path` values resolve from the working directory. When adap
 | `transport.device_id` | -1 | Logical device ID for accelerator memory. The default uses the current context. |
 | `io.send.core.num`, `io.prepare.cores.per.send.core`, `io.response.core.num` | 1, 2, 1 | Send threads, workers per sender and response threads. |
 | `batch.io.num`, `sge.group.capacity` | 16, 1024 | Entries per command and slots per group. Group capacity ranges from 32 to 1024. |
+| `io.send.mode` | `group_fence` | Send completion policy. `group_fence` signals the last WQE for each QP in a group. `staging_buffer` keeps the periodic 128-WQE signal cadence. |
 | `max.inflight.wqe`, `max.inflight.node` | 8192, 32 | Shared command and node credits. Use -1 for unlimited nodes. |
 | `qp.num`, `qp.max.inflight.io` | 8, 256 | Data QPs and per-QP entry credits. M900 can use a separate AdminQP with `admin.qp=1`. |
 | `keepalive.timeout.s`, `keepalive.interval.ms` | 5, 100 | Timeout and probe interval. The timeout must exceed the interval to enable probes. |

@@ -53,6 +53,14 @@ void LimitsAndErrors()
     RuntimeConfig out;
     REQUIRE(ParseConfig(input, out).ok());
     REQUIRE(out.view.staticView.kvnsViews.count(kv::HashNamespace("")) == 1);
+    REQUIRE(out.io.sendMode == SendMode::GroupFence);
+    input.attrs["io.send.mode"] = "staging_buffer";
+    REQUIRE(ParseConfig(input, out).ok() && out.io.sendMode == SendMode::StagingBuffer);
+    input.attrs["io.send.mode"] = "group-fence";
+    REQUIRE(ParseConfig(input, out).ok() && out.io.sendMode == SendMode::GroupFence);
+    input.attrs["io.send.mode"] = "invalid";
+    REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
+    input.attrs.erase("io.send.mode");
     input.attrs["kvns"] = "ns";
     REQUIRE(ParseConfig(input, out).ok());
     REQUIRE(out.providerType == kv::TransProviderType::FAKE && out.io.sgesPerGroup == 1024);

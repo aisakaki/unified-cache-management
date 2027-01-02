@@ -43,7 +43,10 @@ struct Session {
             {"max.inflight.wqe",        "32"                    },
             {"keepalive.timeout.s",     "0"                     },
             {"reconnection.interval.s", "1"                     },
-            {"io.send.timeout.ms",      "4000"                  }
+            {"io.send.timeout.ms",      "4000"                  },
+            // Fault tests assert the legacy periodic CQ window. Keep that
+            // policy explicit now that GroupFence is the production default.
+            {"io.send.mode",            "staging_buffer"         }
         };
         config.defaultWaitTimeoutMs = 8000;
         auto& node = config.transportConfigs.emplace_back();

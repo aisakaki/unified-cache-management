@@ -117,6 +117,7 @@ Status AivRoceProviderImpl::Start(const IoLimits& io, const ConnectionOptions& c
     }
     layout = input;
     options = config;
+    sendMode = io.sendMode;
     const auto count = layout.rings.size();
     responses = std::make_unique<Response[]>(layout.wrGroupCount * layout.sgesPerGroup);
     const auto directoryBytes = sizeof(ConnectionEntry) * kMaxConnections;

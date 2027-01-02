@@ -45,6 +45,12 @@ enum class Command { Exist, Load, Store, Delete, GetCustomInfo, KeepAlive };
 enum class Target { M800, M900 };
 enum class SourceRole { Primary, Standby };
 
+// Controls how send-buffer lifetime is fenced by local send completions.
+// GroupFence signals the final submitted WQE for every QP in each SGE group.
+// StagingBuffer retains the periodic 128-WQE signal cadence used by the
+// provider staging rings.
+enum class SendMode { GroupFence, StagingBuffer };
+
 // One configured source address and its role when building connections to a Node.
 struct SourceEndpoint {
     NodeEndpoint endpoint;
@@ -63,6 +69,7 @@ struct IoLimits {
     std::chrono::milliseconds ioSendTimeout{1000};  // No path for a send or retry.
     std::int32_t maxInflightNode{32};               // -1 disables the node limit.
     std::chrono::seconds busyDuration{1};
+    SendMode sendMode{SendMode::GroupFence};
     // Physical slots in each send and response group, independent of IOs per command.
     std::size_t sgesPerGroup{1024};  // 32 through 1024 inclusive.
 };

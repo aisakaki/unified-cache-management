@@ -151,9 +151,18 @@ void CpuRoceProviderImpl::Send(const SealedGroup& group, Sender& sender, bool in
         auto& packet = sender.packets[pos];
         packet.bytes = slot.payload;
         packet.size = bytes;
-        packet.signaled = slot.meta[kSignal] != std::byte{};
+        packet.signaled = limits.sendMode == SendMode::StagingBuffer &&
+                          slot.meta[kSignal] != std::byte{};
         prepared[pos] = i;
         ++chain.count;
+    }
+    if (limits.sendMode == SendMode::GroupFence) {
+        // Each chain is one QP. Signal its last actual WQE, so the CQE fences
+        // the complete chain without inheriting periodic metadata from the
+        // scheduler or from a rejected slot.
+        for (const auto& chain : sender.chains) {
+            if (chain.count) { sender.packets[chain.first + chain.count - 1].signaled = true; }
+        }
     }
     // All command images precede the first doorbell. Verbs submits and rings
     // one QP per call; an SQ with insufficient space takes multiple posts.

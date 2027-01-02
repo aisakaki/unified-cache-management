@@ -142,6 +142,25 @@ void RoundTrip()
     REQUIRE(!fixture.peer.errorCompletions && !fixture.drains);
 }
 
+void GroupFenceSignal()
+{
+    AivAppliance fixture;
+    auto config = fixture.Config();
+    config.attrs["io.send.mode"] = "group_fence";
+    config.attrs["batch.io.num"] = "1";
+    config.attrs["max.inflight.wqe"] = "64";
+    config.attrs["sge.group.capacity"] = "64";
+    kvclient::KvClientInstance client(std::make_unique<kvclient::AivRoceProvider>(), nullptr);
+    REQUIRE(client.Init(config).ok());
+    Until([&] { return fixture.peer.handshakes == 1; });
+    TaskId id{};
+    REQUIRE(client.QueryAsync("demo", std::vector<CacheKey>(64, Key(1)), id).ok());
+    REQUIRE(Wait(client, id).queryResult->matchedKeyCount == 0);
+    Until([&] { return fixture.peer.sentCompletions == 1; });
+    REQUIRE(fixture.peer.commands == 64 && fixture.peer.sentCompletions == 1);
+    REQUIRE(client.Shutdown().ok());
+}
+
 #ifdef KVCLIENT_ENABLE_AIV_ROCE
 void SelectBackend()
 {
@@ -161,6 +180,7 @@ void SelectBackend()
 int main()
 {
     RoundTrip();
+    GroupFenceSignal();
 #ifdef KVCLIENT_ENABLE_AIV_ROCE
     SelectBackend();
 #endif

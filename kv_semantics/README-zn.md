@@ -60,6 +60,7 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 | `transport.device_id` | -1 | 加速器内存使用的逻辑设备号。默认沿用当前上下文。 |
 | `io.send.core.num`、`io.prepare.cores.per.send.core`、`io.response.core.num` | 1、2、1 | 发送线程数、每个发送线程的 Worker 数和响应扫描线程数。 |
 | `batch.io.num`、`sge.group.capacity` | 16、1024 | 每条命令的 IO 上限和每组槽位数。组容量可取 32 至 1024。 |
+| `io.send.mode` | `group_fence` | 发送完成策略。`group_fence` 为每组中每个 QP 的最后一个 WQE 发送 CQE，`staging_buffer` 保留每 128 个 WQE 的周期性信号。 |
 | `max.inflight.wqe`、`max.inflight.node` | 8192、32 | 实例共享的命令和节点额度。节点数设为 -1 表示不限。 |
 | `qp.num`、`qp.max.inflight.io` | 8、256 | 数据 QP 数量和每个 QP 的 IO 额度。M900 可通过 `admin.qp=1` 启用独立的 AdminQP。 |
 | `keepalive.timeout.s`、`keepalive.interval.ms` | 5、100 | 心跳超时和探测间隔。超时大于间隔时启用。 |

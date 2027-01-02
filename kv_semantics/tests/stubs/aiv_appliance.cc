@@ -269,6 +269,8 @@ kv::KvClientConfig AivAppliance::Config() const
         {"keepalive.timeout.s",     "0"                     },
         {"io.send.timeout.ms",      "6000"                  },
         {"busy.duration.s",         "0"                     },
+        // The window checks below validate the periodic staging policy.
+        {"io.send.mode",            "staging_buffer"         },
         {"reconnection.interval.s", "1"                     }
     };
     auto& node = config.transportConfigs.emplace_back();

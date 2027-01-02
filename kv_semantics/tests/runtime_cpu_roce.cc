@@ -30,6 +30,8 @@ kv::KvClientConfig CpuRoceConfig(const CpuRoceAppliance& peer)
     config.attrs["batch.io.num"] = "32";  // The appliance limits each operation to 16.
     config.attrs["io.send.timeout.ms"] = "6000";
     config.attrs["busy.duration.s"] = "0";
+    // Existing CQ-window tests exercise the periodic staging policy explicitly.
+    config.attrs["io.send.mode"] = "staging_buffer";
     kv::NodeEndpoint destination;
     destination.ip = "127.0.0.1";
     destination.port = peer.Port();
@@ -323,6 +325,24 @@ void GroupDoorbells()
     }
 }
 
+void GroupFenceSignal()
+{
+    CpuRoceAppliance peer;
+    auto sdk = kv::CreateKvClient();
+    auto config = CpuRoceConfig(peer);
+    config.attrs["io.send.mode"] = "group_fence";
+    config.attrs["batch.io.num"] = "1";
+    config.attrs["max.inflight.wqe"] = "64";
+    config.attrs["sge.group.capacity"] = "64";
+    REQUIRE(sdk->Init(config).ok());
+    TaskId id;
+    REQUIRE(sdk->QueryAsync("demo", std::vector<CacheKey>(64, MakeKey(1)), id).ok());
+    REQUIRE(Wait(*sdk, id).queryResult->matchedKeyCount == 0);
+    Until([&] { return peer.sentCompletions == 1; });
+    REQUIRE(peer.commands == 64 && peer.sentCompletions == 1);
+    REQUIRE(sdk->Shutdown().ok());
+}
+
 void RejectedSignal()
 {
     CpuRoceAppliance peer;
@@ -497,6 +517,7 @@ int main()
     FullSendQueue();
     DelayedPostReturn();
     GroupDoorbells();
+    GroupFenceSignal();
     RejectedSignal();
     Recovery();
     ConcurrentRings();

@@ -88,6 +88,7 @@ struct AivRoceProviderImpl {
     std::unique_ptr<Response[]> responses;
     std::vector<Port> ports;
     ConnectionOptions options;
+    SendMode sendMode{SendMode::GroupFence};
     std::vector<Stream> streams;
     void* operatorStream{};
     std::array<Event, 2> pendingEvents{};
